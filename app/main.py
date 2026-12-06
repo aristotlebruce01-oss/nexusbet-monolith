@@ -1,6 +1,7 @@
 from dotenv import load_dotenv
 load_dotenv()  # Load environment variables first!
 
+import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from app.routers import nexusbet, aviator
@@ -22,6 +23,8 @@ app.add_middleware(
 )
 
 # Startup hooks for database tables/seeds
+_auto_score_task = None
+
 @app.on_event("startup")
 def startup_event():
     if hasattr(aviator, "startup_initialize_super_admin"):
@@ -52,14 +55,23 @@ async def on_startup():
     await nexusbet.seed_events()
     await nexusbet.sync_league_catalog()
     await nexusbet.db.settings.update_one({"_id": "global"}, {"$setOnInsert": nexusbet.DEFAULT_SETTINGS}, upsert=True)
+    global _auto_score_task
+    if _auto_score_task is None or _auto_score_task.done():
+        _auto_score_task = asyncio.create_task(nexusbet.auto_score_scheduler(), name="nexusbet-auto-score-scheduler")
     logger.info("NexusBet backend ready")
 
 
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-   # client.close() 
-   pass
+   global _auto_score_task
+   if _auto_score_task and not _auto_score_task.done():
+       _auto_score_task.cancel()
+       try:
+           await _auto_score_task
+       except asyncio.CancelledError:
+           pass
+   _auto_score_task = None
 
 # Include your modular router correctly at the app level
 app.include_router(nexusbet.router, prefix="/api/v1/nexusbet", tags=["NexusBet"])

@@ -615,6 +615,9 @@ class EventInput(BaseModel):
     kickoff_at: Optional[datetime] = None
     home_logo_url: Optional[str] = Field(default=None, max_length=2_800_000)
     away_logo_url: Optional[str] = Field(default=None, max_length=2_800_000)
+    auto_score_enabled: bool = False
+    target_home_score: int = Field(default=0, ge=0, le=10)
+    target_away_score: int = Field(default=0, ge=0, le=10)
 
 class EventControlInput(BaseModel):
     status: Optional[Literal["open", "live", "halftime", "paused", "finished", "cancelled"]] = None
@@ -2263,6 +2266,91 @@ def live_event_minute(doc: dict) -> int:
     return min(94, base + elapsed)
 
 
+def build_auto_goal_schedule(event_id: str, home_goals: int, away_goals: int) -> list:
+    """Create a deterministic, spread-out goal plan between minutes 7 and 90."""
+    total = max(0, min(10, int(home_goals or 0)) + min(10, int(away_goals or 0)))
+    if total == 0:
+        return []
+    labels = ["home"] * max(0, min(10, int(home_goals or 0))) + ["away"] * max(0, min(10, int(away_goals or 0)))
+    seed = int(hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:8], 16)
+    rng = random.Random(seed)
+    rng.shuffle(labels)
+    previous = 4
+    schedule = []
+    for index, side in enumerate(labels):
+        ideal = 7 + round(index * 82 / (total + 1))
+        minute = max(previous + 3, min(88, ideal + rng.randint(-2, 2)))
+        if 43 <= minute <= 47:
+            minute = 42 if previous < 42 else 48
+        schedule.append({"minute": minute, "side": side})
+        previous = minute
+    return sorted(schedule, key=lambda item: item["minute"])
+
+
+async def auto_score_scheduler():
+    """Persistent server-side match clock, goal progression and final settlement."""
+    logger = logging.getLogger("nexusbet.auto_score")
+    while True:
+        try:
+            docs = await db.events.find({
+                "auto_score_enabled": True,
+                "status": {"$in": ["live", "halftime"]},
+                "sport": {"$ne": "Virtual Football"},
+            }).to_list(500)
+            now = datetime.now(timezone.utc)
+            for event in docs:
+                event_id = event.get("id")
+                schedule = event.get("auto_goal_schedule") or build_auto_goal_schedule(
+                    event_id, event.get("target_home_score", 0), event.get("target_away_score", 0)
+                )
+                if event.get("status") == "halftime":
+                    try:
+                        halftime_started = datetime.fromisoformat(str(event.get("halftime_started_at") or ""))
+                        if halftime_started.tzinfo is None:
+                            halftime_started = halftime_started.replace(tzinfo=timezone.utc)
+                    except (TypeError, ValueError):
+                        halftime_started = now
+                    if (now - halftime_started).total_seconds() >= 30:
+                        await db.events.update_one(
+                            {"id": event_id, "status": "halftime", "auto_score_enabled": True},
+                            {"$set": {"status": "live", "minute": 45, "clock_base_minute": 45, "clock_started_at": now.isoformat()}, "$unset": {"halftime_started_at": ""}},
+                        )
+                    continue
+
+                minute = live_event_minute(event)
+                home_score = sum(1 for goal in schedule if goal.get("side") == "home" and int(goal.get("minute", 0)) <= minute)
+                away_score = sum(1 for goal in schedule if goal.get("side") == "away" and int(goal.get("minute", 0)) <= minute)
+
+                if minute >= 94:
+                    result = "home" if home_score > away_score else "away" if away_score > home_score else "draw"
+                    changed = await db.events.update_one(
+                        {"id": event_id, "status": "live", "auto_score_enabled": True},
+                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": 94, "clock_base_minute": 94, "clock_started_at": None, "status": "finished", "result": result, "finished_at": now.isoformat()}},
+                    )
+                    if changed.modified_count:
+                        await settle_event_bets(event_id, result)
+                        await settle_ticket_event(event_id, result)
+                    continue
+
+                if minute >= 45:
+                    await db.events.update_one(
+                        {"id": event_id, "status": "live", "auto_score_enabled": True},
+                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": 45, "clock_base_minute": 45, "clock_started_at": None, "status": "halftime", "halftime_home_score": home_score, "halftime_away_score": away_score, "halftime_started_at": now.isoformat()}},
+                    )
+                    continue
+
+                if int(event.get("home_score", 0) or 0) != home_score or int(event.get("away_score", 0) or 0) != away_score or int(event.get("minute", 0) or 0) != minute:
+                    await db.events.update_one(
+                        {"id": event_id, "status": "live", "auto_score_enabled": True},
+                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": minute}},
+                    )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("Automatic match progression tick failed")
+        await asyncio.sleep(5)
+
+
 def validate_uploaded_crest(value: Optional[str]) -> Optional[str]:
     """Validate and retain small image data URLs in MongoDB (Render disk is ephemeral)."""
     if value in (None, ""):
@@ -2330,6 +2418,9 @@ def event_public(doc: dict) -> dict:
         "created_at": doc.get("created_at"),
         "home_logo_url": doc.get("home_logo_url"),
         "away_logo_url": doc.get("away_logo_url"),
+        "auto_score_enabled": bool(doc.get("auto_score_enabled", False)),
+        "target_home_score": int(doc.get("target_home_score", 0) or 0),
+        "target_away_score": int(doc.get("target_away_score", 0) or 0),
     }
 
 async def hydrate_event_team_assets(doc: dict) -> dict:
@@ -2431,6 +2522,10 @@ async def create_event(body: EventInput, staff: dict = Depends(require_permissio
         "minute": 0,
         "home_score": 0,
         "away_score": 0,
+        "auto_score_enabled": bool(body.auto_score_enabled),
+        "target_home_score": int(body.target_home_score or 0),
+        "target_away_score": int(body.target_away_score or 0),
+        "auto_goal_schedule": build_auto_goal_schedule(str(uuid_event_id), body.target_home_score, body.target_away_score) if body.auto_score_enabled else [],
         "halftime_home_score": None,
         "halftime_away_score": None,
         "result": None,
@@ -2456,6 +2551,10 @@ async def update_event(event_id: str, body: EventInput, staff: dict = Depends(re
         "odds_draw": round(body.odds_draw, 2) if body.odds_draw is not None and body.sport.strip().lower() not in {"basketball", "tennis"} else None,
         "odds_away": round(body.odds_away, 2),
         "kickoff_at": body.kickoff_at.isoformat() if body.kickoff_at else None,
+        "auto_score_enabled": bool(body.auto_score_enabled),
+        "target_home_score": int(body.target_home_score or 0),
+        "target_away_score": int(body.target_away_score or 0),
+        "auto_goal_schedule": build_auto_goal_schedule(event_id, body.target_home_score, body.target_away_score) if body.auto_score_enabled else [],
     }
     if "home_logo_url" in body.model_fields_set:
         home_crest = validate_uploaded_crest(body.home_logo_url)
@@ -2475,11 +2574,40 @@ async def update_event(event_id: str, body: EventInput, staff: dict = Depends(re
     return event_public(doc)
 
 
+@router.delete("/admin/events/clear")
+async def clear_unused_events(staff: dict = Depends(require_permission("events.manage"))):
+    """Clear fixture records only when no bet or ticket history references them."""
+    docs = await db.events.find({"sport": {"$ne": "Virtual Football"}}).to_list(500)
+    deleted = 0
+    skipped = 0
+    for event in docs:
+        event_id = event.get("id")
+        if not event_id:
+            continue
+        bet_count = await db.bets.count_documents({"event_id": event_id})
+        ticket_count = await db.tickets.count_documents({"selections.event_id": event_id})
+        if bet_count or ticket_count:
+            skipped += 1
+            continue
+        await db.events.delete_one({"id": event_id})
+        await db.event_crests.delete_many({"_id": {"$in": [f"{event_id}:home", f"{event_id}:away"]}})
+        deleted += 1
+    return {"ok": True, "deleted": deleted, "skipped_with_betting_history": skipped}
+
+
 @router.delete("/admin/events/{event_id}")
 async def delete_event(event_id: str, staff: dict = Depends(require_permission("events.manage"))):
+    event = await db.events.find_one({"id": event_id})
+    if not event:
+        raise HTTPException(status_code=404, detail="Event not found")
+    bet_count = await db.bets.count_documents({"event_id": event_id})
+    ticket_count = await db.tickets.count_documents({"selections.event_id": event_id})
+    if bet_count or ticket_count:
+        raise HTTPException(status_code=409, detail="This event has betting records and cannot be deleted. Finish and settle it to preserve ticket history.")
     await db.events.delete_one({"id": event_id})
     await db.event_crests.delete_many({"_id": {"$in": [f"{event_id}:home", f"{event_id}:away"]}})
     return {"ok": True}
+
 
 
 @router.get("/admin/permissions")
