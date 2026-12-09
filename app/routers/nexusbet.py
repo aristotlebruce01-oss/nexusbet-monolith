@@ -502,8 +502,9 @@ def require_permission(permission: str = ""):
 
 DEFAULT_PAYMENT_METHODS = {
     "mtn": {"id": "mtn", "label": "MTN MoMo", "provider": "mtn", "active": True},
-    "telecel": {"id": "telecel", "label": "Telecel Cash", "provider": "vod", "active": True},
-    "airteltigo": {"id": "airteltigo", "label": "AirtelTigo Money", "provider": "atl", "active": True},
+    "telecel": {"id": "telecel", "label": "Telecel Cash", "provider": "telecel", "active": True},
+    "airteltigo": {"id": "airteltigo", "label": "AirtelTigo Money", "provider": "airteltigo", "active": True},
+    "gmoney": {"id": "gmoney", "label": "G-Money", "provider": "gmoney", "active": True},
 }
 
 DEFAULT_SETTINGS = {
@@ -584,7 +585,7 @@ async def get_settings() -> dict:
 
 def public_payment_methods(settings: dict, include_inactive: bool = False) -> list:
     methods = []
-    for key in ("mtn", "telecel", "airteltigo"):
+    for key in ("mtn", "telecel", "airteltigo", "gmoney"):
         cfg = dict(settings["payment_methods"][key])
         if include_inactive or cfg.get("active", True):
             methods.append({"id": key, "label": cfg["label"], "active": bool(cfg.get("active", True))})
@@ -658,7 +659,7 @@ class VirtualControlInput(BaseModel):
 
 class DepositInput(BaseModel):
     amount: float = Field(gt=0, le=1000000)
-    method: Literal["mtn", "telecel", "airteltigo"]
+    method: Literal["mtn", "telecel", "airteltigo", "gmoney"]
     phone_number: str = Field(min_length=7, max_length=25)
 
 
@@ -666,7 +667,7 @@ class DepositInput(BaseModel):
 
 class WithdrawInput(BaseModel):
     amount: float = Field(gt=0, le=1000000)
-    method: Literal["mtn", "telecel", "airteltigo"] = "mtn"
+    method: Literal["mtn", "telecel", "airteltigo", "gmoney"] = "mtn"
     destination: str = Field(min_length=4, max_length=120)
     phone_number: str = Field(min_length=7, max_length=25)
 
@@ -1631,17 +1632,26 @@ async def wallet_payment_methods(user: dict = Depends(get_current_user)):
 
 
 
-OPUSTACK_BASE_URL = os.getenv("OPUSTACK_BASE_URL", "https://opustack-pay-production.up.railway.app").rstrip("/")
-OPUSTACK_NETWORKS = {"mtn": "MTN", "telecel": "TELECEL", "airteltigo": "AT"}
+PAYMULTI_BASE_URL = os.getenv("PAYMULTI_BASE_URL", "https://paymultigateway.com/api/v1").rstrip("/")
+PAYMULTI_NETWORKS = {"mtn": "mtn", "telecel": "telecel", "airteltigo": "airteltigo", "gmoney": "gmoney"}
 
 
-async def _opustack_request(method: str, path: str, payload: Optional[dict] = None):
-    secret = os.getenv("OPUSTACK_SECRET", "").strip()
+async def _paymulti_request(method: str, path: str, payload: Optional[dict] = None,
+                            idempotency_key: Optional[str] = None):
+    secret = os.getenv("PAYMULTI_SECRET_KEY", "").strip()
     if not secret:
-        raise HTTPException(status_code=503, detail="OpusTack Pay is not configured yet. Please contact support.")
-    headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json", "Accept": "application/json"}
+        raise HTTPException(status_code=503, detail="PayMultiGateway is not configured yet. Please contact support.")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key[:255]
+
     def _request():
-        return requests.request(method, f"{OPUSTACK_BASE_URL}{path}", headers=headers, json=payload, timeout=30)
+        return requests.request(method, f"{PAYMULTI_BASE_URL}{path}", headers=headers, json=payload, timeout=30)
+
     try:
         response = await asyncio.to_thread(_request)
         try:
@@ -1649,74 +1659,156 @@ async def _opustack_request(method: str, path: str, payload: Optional[dict] = No
         except ValueError:
             body = {}
     except requests.RequestException as exc:
-        logging.getLogger(__name__).exception("OpusTack request failed (%s %s)", method, path)
-        raise HTTPException(status_code=502, detail="Could not reach OpusTack Pay. Please try again.") from exc
-    if response.status_code >= 400 or not isinstance(body, dict) or body.get("status") is False:
-        message = body.get("message") or body.get("error") or "OpusTack Pay rejected the request."
-        logging.getLogger(__name__).warning("OpusTack API rejection status=%s path=%s", response.status_code, path)
+        logging.getLogger(__name__).exception("PayMultiGateway request failed (%s %s)", method, path)
+        raise HTTPException(status_code=502, detail="Could not reach PayMultiGateway. Please try again.") from exc
+
+    if response.status_code >= 400 or not isinstance(body, dict):
+        error = body.get("error") if isinstance(body, dict) else {}
+        message = (error.get("message") if isinstance(error, dict) else None) or body.get("message") or "PayMultiGateway rejected the request."
+        request_id = (error.get("request_id") if isinstance(error, dict) else None) or response.headers.get("Request-Id")
+        logging.getLogger(__name__).warning(
+            "PayMultiGateway rejection status=%s path=%s request_id=%s code=%s",
+            response.status_code, path, request_id,
+            error.get("code") if isinstance(error, dict) else None,
+        )
         raise HTTPException(status_code=502, detail=str(message)[:250])
     return body
 
 
-def _opustack_data(payload: dict) -> dict:
+def _paymulti_data(payload: dict) -> dict:
     data = payload.get("data")
-    return data if isinstance(data, dict) else {}
+    return data if isinstance(data, dict) else payload
 
 
-async def _complete_opustack_deposit(reference: str, amount_minor: int, currency: str = "GHS"):
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "gateway_reference": reference})
-    if not txn or str(currency).upper() != "GHS":
+async def _complete_paymulti_deposit(payment_id: str, amount_minor: int, currency: str = "GHS",
+                                     merchant_reference: Optional[str] = None, payment_data: Optional[dict] = None):
+    query = {
+        "type": "deposit",
+        "gateway": "paymulti",
+        "$or": [
+            {"gateway_payment_id": payment_id},
+            {"gateway_reference": payment_id},
+        ],
+    }
+    if merchant_reference:
+        query["$or"].append({"reference": merchant_reference})
+    txn = await db.transactions.find_one(query)
+    if not txn:
+        logging.getLogger(__name__).warning("PayMultiGateway success event has no matching NexusBet deposit: %s", payment_id)
         return False
+
     expected_minor = int(round(float(txn.get("amount", 0)) * 100))
-    if int(amount_minor) != expected_minor:
-        logging.getLogger(__name__).warning("OpusTack amount mismatch for deposit transaction %s", txn.get("id"))
+    if str(currency).upper() != "GHS" or int(amount_minor) != expected_minor:
+        logging.getLogger(__name__).error(
+            "PayMultiGateway amount/currency mismatch for deposit transaction %s", txn.get("id")
+        )
+        await db.transactions.update_one(
+            {"id": txn["id"], "credited": {"$ne": True}},
+            {"$set": {
+                "status": "review_required",
+                "provider_status": "amount_or_currency_mismatch",
+                "provider_amount_minor": int(amount_minor),
+                "provider_currency": str(currency).upper(),
+            }},
+        )
+        await db.audit_logs.insert_one({
+            "type": "deposit", "action": "provider_amount_or_currency_mismatch",
+            "deposit_id": txn["id"], "user_id": txn.get("user_id"),
+            "gateway": "paymulti", "gateway_reference": payment_id,
+            "expected_amount_minor": expected_minor, "received_amount_minor": int(amount_minor),
+            "received_currency": str(currency).upper(),
+            "at": datetime.now(timezone.utc).isoformat(),
+        })
         return False
+
     if txn.get("credited") or txn.get("status") == "credited":
         return True
-    if txn.get("status") == "pending":
-        claimed = await db.transactions.find_one_and_update(
-            {"id": txn["id"], "status": "pending", "credited": False},
-            {"$set": {"status": "processing", "provider_confirmed_at": datetime.now(timezone.utc).isoformat()}},
-            return_document=ReturnDocument.AFTER,
-        )
-        if not claimed:
-            fresh = await db.transactions.find_one({"id": txn["id"]})
-            return bool(fresh and fresh.get("credited"))
-    elif txn.get("status") != "processing":
-        return False
+
+    # A provider-confirmed success is authoritative, including documented late
+    # confirmations that arrive after a prompt_expired failure.
+    claimed = await db.transactions.find_one_and_update(
+        {"id": txn["id"], "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing", "failed"]}},
+        {"$set": {"status": "processing", "provider_confirmed_at": datetime.now(timezone.utc).isoformat(),
+                  "gateway_payment_id": payment_id}},
+        return_document=ReturnDocument.AFTER,
+    )
+    if not claimed:
+        fresh = await db.transactions.find_one({"id": txn["id"]})
+        return bool(fresh and fresh.get("credited"))
 
     user_id = ObjectId(txn["user_id"])
     target_user = await db.users.find_one({"_id": user_id})
     if not target_user:
+        await db.transactions.update_one({"id": txn["id"], "status": "processing"},
+                                         {"$set": {"status": "review_required", "provider_status": "user_not_found"}})
         return False
+
     bonus_cap = float((await get_settings()).get("first_deposit_bonus_cap", FIRST_DEPOSIT_BONUS_CAP))
     bonus = min(float(txn["amount"]), bonus_cap) if not target_user.get("first_deposit_bonus_awarded", False) else 0.0
-    base_update = {"$inc": {"balance": float(txn["amount"]), "total_deposited": float(txn["amount"])}, "$addToSet": {"credited_deposit_ids": txn["id"]}}
+    base_update = {
+        "$inc": {"balance": float(txn["amount"]), "total_deposited": float(txn["amount"])},
+        "$addToSet": {"credited_deposit_ids": txn["id"]},
+    }
     if bonus:
-        bonus_update = {"$inc": {"balance": float(txn["amount"]) + bonus, "total_deposited": float(txn["amount"])}, "$set": {"first_deposit_bonus_awarded": True}, "$addToSet": {"credited_deposit_ids": txn["id"]}}
-        result = await db.users.update_one({"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}, "first_deposit_bonus_awarded": {"$ne": True}}, bonus_update)
+        bonus_update = {
+            "$inc": {"balance": float(txn["amount"]) + bonus, "total_deposited": float(txn["amount"])},
+            "$set": {"first_deposit_bonus_awarded": True},
+            "$addToSet": {"credited_deposit_ids": txn["id"]},
+        }
+        result = await db.users.update_one(
+            {"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}, "first_deposit_bonus_awarded": {"$ne": True}},
+            bonus_update,
+        )
         if not result.modified_count:
             bonus = 0.0
             result = await db.users.update_one({"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update)
     else:
         result = await db.users.update_one({"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update)
+
     if not result.modified_count:
         already_credited = await db.users.find_one({"_id": user_id, "credited_deposit_ids": txn["id"]}, {"_id": 1})
         if not already_credited:
+            await db.transactions.update_one({"id": txn["id"], "status": "processing"},
+                                             {"$set": {"status": "review_required", "provider_status": "credit_conflict"}})
             return False
         bonus = 0.0
+
     now = datetime.now(timezone.utc).isoformat()
-    await db.transactions.update_one({"id": txn["id"], "status": "processing"}, {"$set": {"status": "credited", "credited": True, "credited_at": now, "bonus_amount": round(bonus, 2)}})
+    extra = {}
+    if isinstance(payment_data, dict):
+        for field in ("fee", "net", "fee_details"):
+            if field in payment_data:
+                extra[f"gateway_{field}"] = payment_data[field]
+    await db.transactions.update_one(
+        {"id": txn["id"], "status": "processing"},
+        {"$set": {"status": "credited", "credited": True, "credited_at": now,
+                  "bonus_amount": round(bonus, 2), "provider_status": "succeeded", **extra}},
+    )
     if bonus:
-        await db.transactions.insert_one({"id": str(uuid.uuid4()), "reference": f"NB-B-{uuid.uuid4().hex[:10].upper()}", "user_id": txn["user_id"], "type": "first_deposit_bonus", "amount": round(bonus, 2), "method": "promotion", "status": "credited", "deposit_reference": txn.get("reference"), "created_at": now, "promotion": "100% first deposit bonus up to GHS 100"})
+        await db.transactions.insert_one({
+            "id": str(uuid.uuid4()), "reference": f"NB-B-{uuid.uuid4().hex[:10].upper()}",
+            "user_id": txn["user_id"], "type": "first_deposit_bonus", "amount": round(bonus, 2),
+            "method": "promotion", "status": "credited", "deposit_reference": txn.get("reference"),
+            "created_at": now, "promotion": "100% first deposit bonus up to GHS 100",
+        })
     referred_by = target_user.get("referred_by")
     if referred_by and ObjectId.is_valid(str(referred_by)) and result.modified_count:
         referrer = await db.users.find_one({"_id": ObjectId(str(referred_by)), "role": {"$in": ["admin", "sub_admin"]}})
         if referrer:
             commission = round(float(txn["amount"]) * REFERRAL_COMMISSION_RATE, 2)
             await db.users.update_one({"_id": referrer["_id"]}, {"$inc": {"commission_total": commission}})
-            await db.transactions.insert_one({"id": str(uuid.uuid4()), "reference": f"NB-C-{uuid.uuid4().hex[:10].upper()}", "user_id": str(referrer["_id"]), "type": "referral_commission", "amount": commission, "deposit_amount": float(txn["amount"]), "referred_user_id": txn["user_id"], "method": "referral", "status": "earned", "commission_rate": REFERRAL_COMMISSION_RATE, "created_at": now, "deposit_reference": txn.get("reference")})
-    await db.audit_logs.insert_one({"type": "deposit", "action": "automatically_credited", "deposit_id": txn["id"], "user_id": txn["user_id"], "amount": txn["amount"], "method": txn["method"], "gateway": "opustack", "gateway_reference": reference, "bonus_amount": round(bonus, 2), "at": now})
+            await db.transactions.insert_one({
+                "id": str(uuid.uuid4()), "reference": f"NB-C-{uuid.uuid4().hex[:10].upper()}",
+                "user_id": str(referrer["_id"]), "type": "referral_commission", "amount": commission,
+                "deposit_amount": float(txn["amount"]), "referred_user_id": txn["user_id"],
+                "method": "referral", "status": "earned", "commission_rate": REFERRAL_COMMISSION_RATE,
+                "created_at": now, "deposit_reference": txn.get("reference"),
+            })
+    await db.audit_logs.insert_one({
+        "type": "deposit", "action": "automatically_credited", "deposit_id": txn["id"],
+        "user_id": txn["user_id"], "amount": txn["amount"], "method": txn["method"],
+        "gateway": "paymulti", "gateway_reference": payment_id, "bonus_amount": round(bonus, 2), "at": now,
+    })
     return True
 
 
@@ -1730,8 +1822,6 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     method_cfg = settings["payment_methods"].get(body.method)
     if not method_cfg or not method_cfg.get("active", True):
         raise HTTPException(status_code=400, detail="This mobile money provider is currently unavailable.")
-    if not user.get("email"):
-        raise HTTPException(status_code=400, detail="Add a valid email address to your account before depositing.")
     phone = re.sub(r"[^0-9]", "", body.phone_number)
     if phone.startswith("0") and len(phone) == 10:
         local_phone = phone
@@ -1741,27 +1831,81 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         international_phone = "+" + phone
     else:
         raise HTTPException(status_code=400, detail="Enter a valid Ghana mobile number, e.g. 0241234567.")
+
     internal_id = str(uuid.uuid4())
     merchant_reference = f"NB-D-{uuid.uuid4().hex[:12].upper()}"
     now = datetime.now(timezone.utc).isoformat()
-    await db.transactions.insert_one({"id": internal_id, "reference": merchant_reference, "user_id": str(user["_id"]), "type": "deposit", "amount": round(body.amount, 2), "method": body.method, "phone_number": local_phone, "status": "initiating", "credited": False, "gateway": "opustack", "created_at": now})
-    payload = {"email": str(user["email"]).lower(), "amount": int(round(float(body.amount) * 100)), "currency": "GHS", "phone": international_phone, "network": OPUSTACK_NETWORKS[body.method], "reference": merchant_reference, "metadata": {"nexusbet_transaction_id": internal_id, "nexusbet_reference": merchant_reference}}
+    await db.transactions.insert_one({
+        "id": internal_id, "reference": merchant_reference, "user_id": str(user["_id"]),
+        "type": "deposit", "amount": round(body.amount, 2), "method": body.method,
+        "phone_number": local_phone, "status": "initiating", "credited": False,
+        "gateway": "paymulti", "created_at": now,
+    })
+
+    amount_minor = int(round(float(body.amount) * 100))
+    # Omit customer.email by default: PayMultiGateway charges GH₵0.20 for each
+    # successful live email receipt. The customer phone is sufficient for MoMo.
+    customer = {"phone": international_phone}
+    if user.get("name"):
+        customer["name"] = str(user["name"])[:120]
+    payload = {
+        "amount": amount_minor,
+        "currency": "GHS",
+        "description": f"NexusBet deposit {merchant_reference}",
+        "reference": merchant_reference,
+        "customer": customer,
+        "payment_method": {
+            "type": "mobile_money",
+            "network": PAYMULTI_NETWORKS[body.method],
+            "phone": local_phone,
+        },
+        "metadata": {"nexusbet_transaction_id": internal_id, "nexusbet_reference": merchant_reference},
+    }
+    return_url = os.getenv("PAYMULTI_RETURN_URL", "").strip()
+    if return_url:
+        payload["return_url"] = return_url
+
     try:
-        result = await _opustack_request("POST", "/v1/charge", payload)
+        result = await _paymulti_request("POST", "/payments", payload, idempotency_key=merchant_reference)
     except HTTPException:
-        await db.transactions.update_one({"id": internal_id, "status": "initiating"}, {"$set": {"status": "failed", "provider_status": "initialization_failed"}})
+        await db.transactions.update_one(
+            {"id": internal_id, "status": "initiating"},
+            {"$set": {"status": "failed", "provider_status": "initialization_failed"}},
+        )
         raise
-    data = _opustack_data(result)
-    provider_reference = str(data.get("reference") or "").strip()
-    state = str(data.get("status") or "pending").lower()
-    if not provider_reference:
-        await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "failed", "provider_status": "missing_reference"}})
-        raise HTTPException(status_code=502, detail="OpusTack Pay did not return a payment reference. Please contact support before retrying.")
-    if state in ("failed", "failure", "declined", "rejected"):
-        await db.transactions.update_one({"id": internal_id}, {"$set": {"gateway_reference": provider_reference, "status": "failed", "provider_status": state}})
-        raise HTTPException(status_code=502, detail="OpusTack Pay could not initiate this payment.")
-    await db.transactions.update_one({"id": internal_id}, {"$set": {"gateway_reference": provider_reference, "status": "pending", "provider_status": state, "gateway_next_action": data.get("next_action")}})
-    return {"id": internal_id, "reference": provider_reference, "merchant_reference": merchant_reference, "status": state, "next_action": data.get("next_action"), "requires_otp": data.get("next_action") == "submit_otp", "message": result.get("message") or "Approve the Moolre Mobile Money prompt on your phone."}
+
+    data = _paymulti_data(result)
+    payment_id = str(data.get("id") or "").strip()
+    state = str(data.get("status") or "processing").lower()
+    if not payment_id:
+        await db.transactions.update_one(
+            {"id": internal_id, "status": "initiating"},
+            {"$set": {"status": "review_required", "provider_status": "missing_payment_id"}},
+        )
+        raise HTTPException(status_code=502, detail="PayMultiGateway did not return a payment ID. Contact support before retrying.")
+
+    if state in ("failed", "canceled", "cancelled"):
+        await db.transactions.update_one(
+            {"id": internal_id, "status": "initiating"},
+            {"$set": {"gateway_payment_id": payment_id, "gateway_reference": payment_id,
+                      "status": "failed", "provider_status": state}},
+        )
+        raise HTTPException(status_code=502, detail="PayMultiGateway could not initiate this payment.")
+
+    await db.transactions.update_one(
+        {"id": internal_id, "status": "initiating"},
+        {"$set": {"gateway_payment_id": payment_id, "gateway_reference": payment_id,
+                  "status": "pending", "provider_status": state,
+                  "checkout_url": data.get("checkout_url"), "checkout_expires_at": data.get("checkout_expires_at")}},
+    )
+    next_action = data.get("next_action")
+    requires_otp = isinstance(next_action, dict) and next_action.get("type") == "otp"
+    return {
+        "id": internal_id, "reference": payment_id, "merchant_reference": merchant_reference,
+        "status": state, "next_action": next_action, "requires_otp": requires_otp,
+        "checkout_url": data.get("checkout_url"),
+        "message": "Approve the PayMultiGateway mobile money prompt on your phone. Your wallet is credited after provider confirmation.",
+    }
 
 
 @router.post("/wallet/deposit/otp")
@@ -1770,65 +1914,174 @@ async def submit_wallet_deposit_otp(body: dict, user: dict = Depends(get_current
     otp = str(body.get("otp") or "").strip()
     if not reference or not otp or len(otp) > 12:
         raise HTTPException(status_code=400, detail="Enter the verification code sent to your phone.")
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "gateway_reference": reference, "user_id": str(user["_id"]), "status": "pending"})
+    txn = await db.transactions.find_one({
+        "type": "deposit", "gateway": "paymulti", "gateway_payment_id": reference,
+        "user_id": str(user["_id"]), "status": "pending",
+    })
     if not txn:
-        raise HTTPException(status_code=404, detail="Pending OpusTack deposit not found.")
-    result = await _opustack_request("POST", "/v1/charge/submit_otp", {"reference": reference, "otp": otp})
-    data = _opustack_data(result)
-    return {"status": str(data.get("status") or "pending").lower(), "message": result.get("message") or "Verification code submitted. Approve the payment prompt if requested, then check payment status."}
+        raise HTTPException(status_code=404, detail="Pending PayMultiGateway deposit not found.")
+    result = await _paymulti_request("POST", f"/payments/{quote(reference, safe='')}/otp", {"otp": otp})
+    data = _paymulti_data(result)
+    next_action = data.get("next_action")
+    return {
+        "status": str(data.get("status") or "processing").lower(),
+        "requires_otp": isinstance(next_action, dict) and next_action.get("type") == "otp",
+        "message": "Verification code submitted. Approve the payment prompt if requested, then check payment status.",
+    }
 
 
 @router.get("/wallet/deposit/verify/{reference}")
 async def verify_wallet_deposit(reference: str, user: dict = Depends(get_current_user)):
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "gateway_reference": reference, "user_id": str(user["_id"])})
+    txn = await db.transactions.find_one({
+        "type": "deposit", "gateway": "paymulti", "gateway_payment_id": reference,
+        "user_id": str(user["_id"]),
+    })
     if not txn:
         raise HTTPException(status_code=404, detail="Deposit reference not found.")
     if txn.get("credited"):
         return {"status": "credited", "message": "Payment confirmed and wallet credited."}
-    result = await _opustack_request("GET", f"/v1/transactions/verify/{quote(reference, safe='')}")
-    data = _opustack_data(result)
-    state = str(data.get("status") or "pending").lower()
-    if state == "success":
+
+    result = await _paymulti_request("GET", f"/payments/{quote(reference, safe='')}")
+    data = _paymulti_data(result)
+    state = str(data.get("status") or "processing").lower()
+    if state == "succeeded":
         try:
             paid_amount = int(data.get("amount"))
         except (TypeError, ValueError):
             paid_amount = -1
-        if await _complete_opustack_deposit(reference, paid_amount, str(data.get("currency") or "GHS")):
+        if await _complete_paymulti_deposit(
+            reference, paid_amount, str(data.get("currency") or "GHS"),
+            merchant_reference=str(data.get("reference") or txn.get("reference") or ""),
+            payment_data=data,
+        ):
             return {"status": "credited", "message": "Payment confirmed and wallet credited."}
         raise HTTPException(status_code=409, detail="Payment verification amount or currency did not match this deposit. Contact support.")
-    if state in ("failed", "reversed"):
-        await db.transactions.update_one({"id": txn["id"], "status": "pending"}, {"$set": {"status": "failed", "provider_status": state}})
+
+    if state in ("failed", "canceled", "cancelled", "reversed"):
+        await db.transactions.update_one(
+            {"id": txn["id"], "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing"]}},
+            {"$set": {"status": "failed", "provider_status": state}},
+        )
         return {"status": "failed", "message": "The Mobile Money payment was not completed."}
-    return {"status": "pending", "message": "Payment is still pending. Approve the Moolre prompt on your phone; it is not paid yet."}
+    return {"status": "pending", "message": "Payment is still pending. Approve the PayMultiGateway prompt on your phone; it is not paid yet."}
 
 
-@router.post("/payments/opustack/webhook")
-async def opustack_webhook(request: Request):
-    secret = os.getenv("OPUSTACK_SECRET", "").strip()
+@router.post("/payments/paymulti/webhook")
+async def paymulti_webhook(request: Request):
+    secret = os.getenv("PAYMULTI_WEBHOOK_SECRET", "").strip()
     if not secret:
-        raise HTTPException(status_code=503, detail="OpusTack webhook is not configured")
+        raise HTTPException(status_code=503, detail="PayMultiGateway webhook is not configured.")
+
     raw = await request.body()
-    signature = request.headers.get("x-opustack-signature", "").strip().lower()
-    if not signature:
-        raise HTTPException(status_code=401, detail="Missing OpusTack webhook signature")
-    expected = hmac.new(secret.encode(), raw, hashlib.sha512).hexdigest()
-    if not hmac.compare_digest(signature, expected):
-        raise HTTPException(status_code=401, detail="Invalid OpusTack webhook signature")
+    signature_header = request.headers.get("PayMulti-Signature", "").strip()
+    parts = {}
+    for part in signature_header.split(","):
+        if "=" in part:
+            key, value = part.strip().split("=", 1)
+            parts[key.strip()] = value.strip()
+    timestamp = parts.get("t")
+    signature = parts.get("v1", "")
+    if not timestamp or not signature:
+        raise HTTPException(status_code=401, detail="Missing or invalid PayMultiGateway signature.")
+    try:
+        timestamp_int = int(timestamp)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid PayMultiGateway signature timestamp.")
+    if abs(int(datetime.now(timezone.utc).timestamp()) - timestamp_int) > 300:
+        raise HTTPException(status_code=401, detail="PayMultiGateway webhook timestamp is outside the allowed window.")
+
+    signed_payload = timestamp.encode("ascii") + b"." + raw
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.lower(), expected.lower()):
+        raise HTTPException(status_code=401, detail="Invalid PayMultiGateway webhook signature.")
+
     try:
         event = json.loads(raw.decode("utf-8"))
-        if not isinstance(event, dict): raise ValueError("Expected object")
+        if not isinstance(event, dict):
+            raise ValueError("Expected object")
     except (ValueError, UnicodeDecodeError):
-        raise HTTPException(status_code=400, detail="Invalid webhook payload")
-    event_name = str(event.get("event") or "").lower()
-    data = event.get("data") if isinstance(event.get("data"), dict) else {}
-    reference = str(data.get("reference") or "").strip()
-    state = str(data.get("status") or "").lower()
-    if event_name == "charge.success" or state == "success":
-        try: amount_minor = int(data.get("amount"))
-        except (TypeError, ValueError): amount_minor = -1
-        await _complete_opustack_deposit(reference, amount_minor, str(data.get("currency") or "GHS"))
-    elif event_name == "charge.failed" or state in ("failed", "reversed"):
-        await db.transactions.update_one({"type": "deposit", "gateway": "opustack", "gateway_reference": reference, "status": "pending"}, {"$set": {"status": "failed", "provider_status": state or event_name}})
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.")
+
+    event_id = request.headers.get("PayMulti-Event-Id") or str(event.get("id") or "").strip()
+    event_type = (request.headers.get("PayMulti-Event-Type") or event.get("type") or "").strip().lower()
+    event_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    payment = event_data.get("object") if isinstance(event_data.get("object"), dict) else event_data
+    if not event_id:
+        raise HTTPException(status_code=400, detail="PayMultiGateway event ID is missing.")
+
+    existing_event = await db.paymulti_webhook_events.find_one({"event_id": event_id})
+    if existing_event and existing_event.get("processing_status") == "processed":
+        return {"received": True, "duplicate": True}
+    if not existing_event:
+        try:
+            await db.paymulti_webhook_events.insert_one({
+                "event_id": event_id, "event_type": event_type,
+                "processing_status": "processing",
+                "received_at": datetime.now(timezone.utc).isoformat(),
+            })
+        except Exception as exc:
+            # A concurrent delivery may have inserted the event first. Re-read it;
+            # only skip if that delivery has completed processing.
+            if exc.__class__.__name__ not in ("DuplicateKeyError", "BulkWriteError"):
+                raise
+            existing_event = await db.paymulti_webhook_events.find_one({"event_id": event_id})
+            if existing_event and existing_event.get("processing_status") == "processed":
+                return {"received": True, "duplicate": True}
+
+    payment_id = str(payment.get("id") or "").strip()
+    merchant_reference = str(payment.get("reference") or "").strip()
+    state = str(payment.get("status") or "").lower()
+
+    if event_type == "payment.succeeded" or state == "succeeded":
+        try:
+            amount_minor = int(payment.get("amount"))
+        except (TypeError, ValueError):
+            amount_minor = -1
+        await _complete_paymulti_deposit(
+            payment_id, amount_minor, str(payment.get("currency") or "GHS"),
+            merchant_reference=merchant_reference, payment_data=payment,
+        )
+    elif event_type == "payment.reversed" or state == "reversed":
+        match = {"type": "deposit", "gateway": "paymulti"}
+        if payment_id:
+            match["$or"] = [{"gateway_payment_id": payment_id}, {"gateway_reference": payment_id}]
+            if merchant_reference:
+                match["$or"].append({"reference": merchant_reference})
+        elif merchant_reference:
+            match["reference"] = merchant_reference
+        reversed_txn = await db.transactions.find_one(match)
+        if reversed_txn and reversed_txn.get("credited"):
+            await db.transactions.update_one(
+                {"id": reversed_txn["id"]},
+                {"$set": {"provider_reversal_review_required": True, "provider_status": "reversed"}},
+            )
+            await db.audit_logs.insert_one({
+                "type": "deposit", "action": "provider_reversal_after_credit",
+                "deposit_id": reversed_txn["id"], "user_id": reversed_txn.get("user_id"),
+                "gateway": "paymulti", "gateway_reference": payment_id,
+                "amount": reversed_txn.get("amount"), "at": datetime.now(timezone.utc).isoformat(),
+            })
+        elif reversed_txn:
+            await db.transactions.update_one(
+                {"id": reversed_txn["id"], "credited": {"$ne": True}},
+                {"$set": {"status": "failed", "provider_status": "reversed"}},
+            )
+    elif event_type in ("payment.failed", "payment.canceled") or state in ("failed", "canceled", "cancelled"):
+        match = {"type": "deposit", "gateway": "paymulti", "credited": {"$ne": True}}
+        if payment_id:
+            match["$or"] = [{"gateway_payment_id": payment_id}, {"gateway_reference": payment_id}]
+            if merchant_reference:
+                match["$or"].append({"reference": merchant_reference})
+        elif merchant_reference:
+            match["reference"] = merchant_reference
+        await db.transactions.update_one(
+            match,
+            {"$set": {"status": "failed", "provider_status": state or event_type}},
+        )
+    await db.paymulti_webhook_events.update_one(
+        {"event_id": event_id},
+        {"$set": {"processing_status": "processed", "processed_at": datetime.now(timezone.utc).isoformat()}},
+    )
     return {"received": True}
 
 
@@ -2149,7 +2402,7 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
     if txn.get("type") not in ("deposit", "withdrawal"):
         raise HTTPException(status_code=400, detail="This transaction type cannot be reviewed here")
     if txn.get("type") == "deposit":
-        raise HTTPException(status_code=409, detail="Deposits are verified and credited automatically by OpusTack Pay. Manual deposit review is disabled.")
+        raise HTTPException(status_code=409, detail="Deposits are verified and credited automatically by PayMultiGateway. Manual deposit review is disabled.")
     # Withdrawal approvals/rejections must start from PENDING only. PROCESSING
     # means a provider request may already be in flight; never issue another payout.
     if txn.get("status") != "pending":
@@ -2231,7 +2484,7 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
             await session.end_session()
         return {"ok": True, "status": "approved", "credited_amount": round(float(amount) + bonus_amount, 2), "bonus_amount": round(bonus_amount, 2)}
 
-    # OpusTack payouts are requested from the OpusTack dashboard, not via a documented payout API.
+    # PayMultiGateway documentation does not currently define a payout-creation API.
     # Admin approval records the manual settlement workflow; it does not send a provider payout.
     if action == "approve":
         result = await db.transactions.update_one(
@@ -2243,7 +2496,7 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
         if result.modified_count != 1:
             raise HTTPException(status_code=409, detail="Withdrawal was already reviewed")
         await db.audit_logs.insert_one({"type": "withdrawal", "action": "approved_for_manual_settlement", "transaction_id": transaction_id, "user_id": user_id, "amount": float(amount), "reviewed_by": str(staff["_id"]), "at": reviewed_at})
-        return {"ok": True, "status": "approved", "payout_status": "manual_settlement_required", "message": "Withdrawal approved. Complete the payout through your configured settlement account or OpusTack dashboard, then record it as paid."}
+        return {"ok": True, "status": "approved", "payout_status": "manual_settlement_required", "message": "Withdrawal approved. Complete the payout through your configured settlement account then record it as paid."}
 
     result = await db.transactions.update_one(
         {"id": transaction_id, "type": "withdrawal", "status": "pending"},

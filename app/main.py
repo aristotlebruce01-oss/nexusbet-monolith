@@ -50,6 +50,7 @@ async def on_startup():
     await nexusbet.db.events.create_index("kickoff_at")
     await nexusbet.db.transactions.create_index("transaction_reference", unique=True, sparse=True)
     await nexusbet.db.audit_logs.create_index("at")
+    await nexusbet.db.paymulti_webhook_events.create_index("event_id", unique=True)
     await nexusbet.seed_admin()
     await nexusbet.normalize_legacy_football_events()
     await nexusbet.seed_events()
