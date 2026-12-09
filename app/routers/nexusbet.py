@@ -711,13 +711,13 @@ class DepositCleanupInput(BaseModel):
 
 class BetInput(BaseModel):
     event_id: str = Field(min_length=1, max_length=100)
-    market: Literal["match_result", "double_chance", "correct_score", "ht_draw_ft", "goals_over_under", "both_teams_score"] = "match_result"
+    market: Literal["match_result", "double_chance", "correct_score", "ht_draw_ft", "goals_over_under", "both_teams_score", "first_half_result", "team_goals", "odd_even", "win_either_half"] = "match_result"
     selection: str = Field(min_length=1, max_length=80)
     stake: float = Field(gt=0, le=100000)
 
 class TicketSelection(BaseModel):
     event_id: str = Field(min_length=1, max_length=100)
-    market: Literal["match_result", "double_chance", "correct_score", "ht_draw_ft", "goals_over_under", "both_teams_score"] = "match_result"
+    market: Literal["match_result", "double_chance", "correct_score", "ht_draw_ft", "goals_over_under", "both_teams_score", "first_half_result", "team_goals", "odd_even", "win_either_half"] = "match_result"
     selection: str = Field(min_length=1, max_length=80)
 
 class TicketInput(BaseModel):
@@ -940,6 +940,28 @@ def _fixture_market_price(event: dict, selection: str) -> float:
     if selection in {"win1","win2"}:
         seed=sum(ord(c) for c in str(event.get("id") or event.get("home","")))
         return round((6.1+(seed%17)*0.11) if selection=="win1" else (6.4+(seed%19)*0.10),2)
+    if selection in {"home", "draw", "away"}:
+        # First-half result prices use half of the full-match goal expectation.
+        lh, la = _goal_lambdas(event)
+        lh, la = lh * 0.48, la * 0.48
+        probs = {"home": 0.0, "draw": 0.0, "away": 0.0}
+        for h in range(6):
+            for a in range(6):
+                prob = _poisson(h, lh) * _poisson(a, la)
+                probs["home" if h > a else "away" if a > h else "draw"] += prob
+        return round(max(1.15, min(20, margin / max(probs[selection], 0.02))), 2)
+    if selection in {"odd", "even"}:
+        odd = 0.0
+        for h in range(7):
+            for a in range(7):
+                if (h + a) % 2: odd += _poisson(h, lh) * _poisson(a, la)
+        return round(max(1.5, min(3.5, margin / max(odd if selection == "odd" else 1-odd, 0.02))), 2)
+    if re.fullmatch(r"(?:home|away)_(?:over|under)_\d+(?:\.\d+)?", selection):
+        side, direction, raw_line = selection.split("_")
+        line = float(raw_line); lam = lh if side == "home" else la
+        over = sum(_poisson(g, lam) for g in range(7) if g > line)
+        prob = over if direction == "over" else 1-over
+        return round(max(1.12, min(9, margin / max(prob, 0.02))), 2)
     raise HTTPException(status_code=400, detail="Unsupported selection")
 
 def selection_odds(event: dict, selection: str) -> float:
@@ -961,14 +983,26 @@ def selection_odds(event: dict, selection: str) -> float:
 def market_odds(event: dict, market: str, selection: str) -> float:
     if market == "match_result": return selection_odds(event, selection)
     if market == "double_chance":
-        aliases = {"dc_team_1": 1.25, "dc_team_2": 1.45, "1X": 1.25, "X2": 1.45}
-        if selection not in aliases: raise HTTPException(status_code=400, detail="Unsupported double chance selection")
-        return aliases[selection]
+        if selection not in {"dc_team_1", "dc_team_2", "1X", "X2"}:
+            raise HTTPException(status_code=400, detail="Unsupported double chance selection")
+        prices = [selection_odds(event, side) for side in ("home", "draw", "away")]
+        implied = [1 / price for price in prices]
+        total = sum(implied)
+        probability = (implied[0] + implied[1]) / total if selection in {"dc_team_1", "1X"} else (implied[1] + implied[2]) / total
+        return round(max(1.01, 1.04 / max(probability, 0.01)), 2)
     if market == "correct_score" and selection not in CORRECT_SCORE_OPTIONS:
         raise HTTPException(status_code=400, detail="Unsupported correct score selection")
     if market == "ht_draw_ft" and selection not in {"home","draw","away","win1","win2","ht_draw_ft_home","ht_draw_ft_draw","ht_draw_ft_away"}:
         raise HTTPException(status_code=400, detail="Unsupported half-time/full-time selection")
-    if market in {"correct_score","goals_over_under","both_teams_score","ht_draw_ft"}:
+    if market == "first_half_result" and selection not in {"home", "draw", "away"}:
+        raise HTTPException(status_code=400, detail="Unsupported first-half selection")
+    if market == "team_goals" and not re.fullmatch(r"(?:home|away)_(?:over|under)_\d+(?:\.\d+)?", selection):
+        raise HTTPException(status_code=400, detail="Unsupported team-goals selection")
+    if market == "odd_even" and selection not in {"odd", "even"}:
+        raise HTTPException(status_code=400, detail="Unsupported odd/even selection")
+    if market == "win_either_half" and selection not in {"home", "away"}:
+        raise HTTPException(status_code=400, detail="Unsupported win-either-half selection")
+    if market in {"correct_score","goals_over_under","both_teams_score","ht_draw_ft","first_half_result","team_goals","odd_even","win_either_half"}:
         return _fixture_market_price(event, selection)
     raise HTTPException(status_code=400, detail="Unsupported betting market")
 
@@ -1000,6 +1034,26 @@ def selection_wins(bet: dict, event: dict, result: str) -> bool:
         if ht_home is None or ht_away is None or int(ht_home) != int(ht_away):
             return False
         return selection in {"home", "win1", "ht_draw_ft_home"} and result == "home" or selection in {"draw", "ht_draw_ft_draw"} and result == "draw" or selection in {"away", "win2", "ht_draw_ft_away"} and result == "away"
+    if market == "first_half_result":
+        h, a = event.get("halftime_home_score"), event.get("halftime_away_score")
+        if h is None or a is None: return False
+        actual = "home" if int(h) > int(a) else "away" if int(a) > int(h) else "draw"
+        return selection == actual
+    if market == "team_goals":
+        side, direction, raw_line = selection.split("_")
+        goals = int(event.get("home_score" if side == "home" else "away_score", 0) or 0)
+        line = float(raw_line)
+        return goals > line if direction == "over" else goals < line
+    if market == "odd_even":
+        total = int(event.get("home_score", 0) or 0) + int(event.get("away_score", 0) or 0)
+        return ("odd" if total % 2 else "even") == selection
+    if market == "win_either_half":
+        ht_home, ht_away = event.get("halftime_home_score"), event.get("halftime_away_score")
+        if ht_home is None or ht_away is None: return False
+        ft_home, ft_away = int(event.get("home_score", 0) or 0), int(event.get("away_score", 0) or 0)
+        ht_winner = "home" if int(ht_home) > int(ht_away) else "away" if int(ht_away) > int(ht_home) else None
+        ft_winner = "home" if ft_home > ft_away else "away" if ft_away > ft_home else None
+        return selection in {ht_winner, ft_winner}
     return False
 
 
@@ -1101,12 +1155,19 @@ async def control_event(event_id: str, body: EventControlInput, staff: dict = De
     values = {k: v for k, v in body.model_dump(exclude_none=True).items()}
     requested_status = values.get("status")
 
-    # Start Live always starts a fresh 94-minute real-time clock. Score changes
+    # An explicit staff score edit takes precedence over any optional simulated score plan.
+    if "home_score" in values or "away_score" in values:
+        values["auto_score_enabled"] = False
+        values["auto_goal_schedule"] = []
+
+    # Start Live always starts a fresh 95-minute real-time clock. Score changes
     # made by Admin before/while live are preserved.
     if requested_status == "live":
         # Resume from a paused minute; a fresh match starts at minute 1.
-        resume_minute = int(current.get("minute", 0) or 0) if current.get("status") in ("paused", "halftime") else 1
-        values["minute"] = max(1, min(94, resume_minute))
+        resume_minute = int(current.get("minute", 0) or 0) if current.get("status") == "paused" else 0
+        half = 2 if resume_minute >= 45 or current.get("status") == "halftime" else 1
+        values["minute"] = max(46, resume_minute) if half == 2 else max(0, resume_minute)
+        values["clock_half"] = half
         values["clock_base_minute"] = values["minute"]
         values["clock_started_at"] = datetime.now(timezone.utc).isoformat()
         values.pop("result", None)
@@ -1119,10 +1180,12 @@ async def control_event(event_id: str, body: EventControlInput, staff: dict = De
         values["clock_started_at"] = None
         values["halftime_home_score"] = int(current.get("home_score", 0) or 0)
         values["halftime_away_score"] = int(current.get("away_score", 0) or 0)
+        values["halftime_started_at"] = datetime.now(timezone.utc).isoformat()
 
     if requested_status == "paused":
         values["minute"] = live_event_minute(current)
         values["clock_base_minute"] = values["minute"]
+        values["clock_half"] = int(current.get("clock_half", 1) or 1)
         values["clock_started_at"] = None
 
     # Finish Match freezes the event at 94 minutes and settles every ticket
@@ -1132,14 +1195,27 @@ async def control_event(event_id: str, body: EventControlInput, staff: dict = De
         away_score = int(values.get("away_score", current.get("away_score", 0)) or 0)
         values["home_score"] = home_score
         values["away_score"] = away_score
-        values["minute"] = 94
-        values["clock_base_minute"] = 94
+        values["minute"] = 95
+        values["clock_base_minute"] = 95
         values["clock_started_at"] = None
         values["result"] = "home" if home_score > away_score else "away" if away_score > home_score else "draw"
 
-    # Any score update while live keeps the already-running clock.
+    # Score-only updates keep the running clock. An explicit Admin minute override
+    # resets the phase anchor to UTC now so the displayed clock remains stable.
     if requested_status is None and current.get("status") == "live":
-        values.pop("minute", None)
+        if "minute" in values:
+            manual_minute = max(0, min(95, int(values["minute"])))
+            previous_half = int(current.get("clock_half", 1) or 1)
+            next_half = 2 if manual_minute >= 46 else 1
+            values["minute"] = manual_minute
+            values["clock_half"] = next_half
+            values["clock_base_minute"] = manual_minute
+            values["clock_started_at"] = datetime.now(timezone.utc).isoformat()
+            if previous_half == 1 and next_half == 2:
+                values["halftime_home_score"] = int(current.get("home_score", 0) or 0)
+                values["halftime_away_score"] = int(current.get("away_score", 0) or 0)
+        else:
+            values.pop("minute", None)
 
     await db.events.update_one({"id": event_id}, {"$set": values})
     updated = await db.events.find_one({"id": event_id})
@@ -1203,6 +1279,8 @@ async def ticket_public(doc: dict):
                      "status": leg.get("status", "pending"),
                      "event_status": ev.get("status") if ev else "finished",
                      "minute": minute,
+                     "home_logo_url": ev.get("home_logo_url") if ev else leg.get("home_logo_url"),
+                     "away_logo_url": ev.get("away_logo_url") if ev else leg.get("away_logo_url"),
                      "score": {"home": score_home, "away": score_away}})
     try:
         stake = round(float(doc.get("stake",0) or 0),2)
@@ -1219,25 +1297,62 @@ async def ticket_public(doc: dict):
             "payout":payout, "created_at":doc.get("created_at"), "settled_at":doc.get("settled_at"), "selections":legs}
 
 async def settle_ticket_event(event_id: str, result: str):
-    tickets = await db.tickets.find({"selections.event_id": event_id, "status": {"$in":["open","pending"]}}).to_list(500)
+    """Settle ticket legs once; claim a winning ticket before crediting its payout."""
+    tickets = await db.tickets.find({"selections.event_id": event_id, "status": {"$in": ["open", "pending"]}}).to_list(1000)
+    event = await db.events.find_one({"id": event_id}) or {}
+    now = datetime.now(timezone.utc).isoformat()
     for ticket in tickets:
-        changed=False
-        for leg in ticket.get("selections",[]):
-            if leg.get("event_id") != event_id or leg.get("status") not in ("open","pending"): continue
-            ev=await db.events.find_one({"id":event_id}) or {}
-            pseudo={"market":leg["market"],"selection":leg["selection"]}
-            leg["status"]="won" if selection_wins(pseudo,ev,result) else "lost"; leg["result"]=result; changed=True
-        if not changed: continue
-        if any(l.get("status")=="lost" for l in ticket.get("selections",[])):
-            ticket["status"]="lost"
-        elif all(l.get("status")=="won" for l in ticket.get("selections",[])):
-            ticket["status"]="won"
-            if ticket.get("stake",0)>0 and not ticket.get("paid",False):
-                ticket["payout"]=round(ticket["potential_win"],2)
-                await db.users.update_one({"_id":ObjectId(ticket["user_id"])},{"$inc":{"balance":ticket["payout"]}})
-                ticket["paid"]=True
-                await db.transactions.insert_one({"id":str(uuid.uuid4()),"reference":f"NB-SET-{ticket['id'][:10].upper()}","user_id":ticket["user_id"],"type":"bet_settlement","amount":ticket["payout"],"method":"demo_wallet","status":"completed","ticket_id":ticket["id"],"created_at":datetime.now(timezone.utc).isoformat()})
-        await db.tickets.update_one({"_id":ticket["_id"]},{"$set":{"selections":ticket["selections"],"status":ticket["status"],"payout":ticket.get("payout",0),"paid":ticket.get("paid",False),"settled_at":datetime.now(timezone.utc).isoformat() if ticket["status"] in ("won","lost") else None}})
+        legs = ticket.get("selections", [])
+        changed = False
+        for leg in legs:
+            if leg.get("event_id") == event_id and leg.get("status", "pending") in ("open", "pending"):
+                leg_result = "void" if result == "void" else ("won" if selection_wins(leg, event, result) else "lost")
+                leg["status"] = leg_result
+                leg["result"] = result
+                changed = True
+        if not changed:
+            continue
+        if any(l.get("status") == "lost" for l in legs):
+            await db.tickets.update_one(
+                {"_id": ticket["_id"], "status": {"$in": ["open", "pending"]}},
+                {"$set": {"selections": legs, "status": "lost", "payout": 0.0, "settled_at": now}},
+            )
+            continue
+        all_done = all(l.get("status") in ("won", "void") for l in legs)
+        if not all_done:
+            await db.tickets.update_one(
+                {"_id": ticket["_id"], "status": {"$in": ["open", "pending"]}},
+                {"$set": {"selections": legs, "status": "pending"}},
+            )
+            continue
+        void_legs = [l for l in legs if l.get("status") == "void"]
+        all_void = all(l.get("status") == "void" for l in legs)
+        if void_legs:
+            active_odds = [float(l.get("odds", 1) or 1) for l in legs if l.get("status") != "void"]
+            adjusted_odds = math.prod(active_odds) if active_odds else 1.0
+            payout = round(float(ticket.get("stake", 0) or 0) * adjusted_odds, 2)
+        else:
+            payout = round(float(ticket.get("potential_win", 0) or 0), 2)
+        final_ticket_status = "void" if all_void else "won"
+        claimed = await db.tickets.find_one_and_update(
+            {"_id": ticket["_id"], "status": {"$in": ["open", "pending"]}, "paid": {"$ne": True}},
+            {"$set": {"status": "settling", "selections": legs, "settlement_claimed_at": now}},
+            return_document=ReturnDocument.AFTER,
+        )
+        if not claimed:
+            continue
+        if payout > 0:
+            await db.users.update_one({"_id": ObjectId(ticket["user_id"])}, {"$inc": {"balance": payout}})
+            await db.transactions.insert_one({
+                "id": str(uuid.uuid4()), "reference": f"NB-SET-{ticket['id'][:10].upper()}",
+                "user_id": ticket["user_id"], "type": "bet_settlement", "amount": payout,
+                "method": "demo_wallet", "status": "completed", "ticket_id": ticket["id"], "created_at": now,
+            })
+        await db.tickets.update_one(
+            {"_id": ticket["_id"], "status": "settling"},
+            {"$set": {"status": final_ticket_status, "payout": payout, "paid": True, "settled_at": now},
+             "$unset": {"settlement_claimed_at": ""}},
+        )
 
 @router.post("/tickets")
 async def create_ticket(body: TicketInput, user: dict = Depends(get_current_user)):
@@ -1246,7 +1361,8 @@ async def create_ticket(body: TicketInput, user: dict = Depends(get_current_user
     selections=[]; total=1.0
     supported_markets = {
         "match_result", "double_chance", "correct_score",
-        "ht_draw_ft", "goals_over_under", "both_teams_score",
+        "ht_draw_ft", "goals_over_under", "both_teams_score", "first_half_result",
+        "team_goals", "odd_even", "win_either_half",
     }
     for item in body.selections:
         ev = await db.events.find_one({"id": item.event_id})
@@ -2243,27 +2359,24 @@ async def update_promotions(enabled: bool, message: str = "", admin: dict = Depe
 
 # ------------------------------------------------------------------ sports events
 def live_event_minute(doc: dict) -> int:
-    """Return the real-time minute for admin-controlled live matches.
-
-    A match runs at real time: one minute of match time equals one real minute,
-    from 0 through 94. Admin controls start the clock; finishing the match
-    freezes it at 94.
-    """
+    """Calculate a persisted UTC match clock, including both half boundaries."""
     status = doc.get("status")
     if status == "finished":
-        return min(94, max(0, int(doc.get("minute", 94) or 0)))
+        return min(95, max(0, int(doc.get("minute", 95) or 0)))
     if status != "live" or not doc.get("clock_started_at"):
-        return min(94, max(0, int(doc.get("minute", 0) or 0)))
+        return min(95, max(0, int(doc.get("minute", 0) or 0)))
     try:
         started = datetime.fromisoformat(str(doc["clock_started_at"]))
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=timezone.utc)
         elapsed = max(0, int((datetime.now(timezone.utc) - started).total_seconds() // 60))
     except (TypeError, ValueError):
         elapsed = 0
-    # Start Live displays minute 1 immediately. The clock then advances once
-    # per real minute and remains within 1–94. The elapsed timer itself is still
-    # a full 94 real minutes, so a match is never accelerated.
-    base = min(94, max(1, int(doc.get("clock_base_minute", 1) or 1)))
-    return min(94, base + elapsed)
+    base = int(doc.get("clock_base_minute", 0) or 0)
+    half = int(doc.get("clock_half", 1) or 1)
+    if half == 1:
+        return min(48, max(0, base + elapsed))
+    return min(95, max(46, base + elapsed))
 
 
 def build_auto_goal_schedule(event_id: str, home_goals: int, away_goals: int) -> list:
@@ -2288,62 +2401,98 @@ def build_auto_goal_schedule(event_id: str, home_goals: int, away_goals: int) ->
 
 
 async def auto_score_scheduler():
-    """Persistent server-side match clock, goal progression and final settlement."""
+    """UTC-driven match lifecycle, clock phases and idempotent ticket settlement."""
     logger = logging.getLogger("nexusbet.auto_score")
     while True:
         try:
-            docs = await db.events.find({
-                "auto_score_enabled": True,
-                "status": {"$in": ["live", "halftime"]},
-                "sport": {"$ne": "Virtual Football"},
-            }).to_list(500)
             now = datetime.now(timezone.utc)
+            docs = await db.events.find({
+                "sport": {"$ne": "Virtual Football"},
+                "status": {"$in": ["open", "scheduled", "live", "halftime"]},
+            }).to_list(1000)
             for event in docs:
                 event_id = event.get("id")
-                schedule = event.get("auto_goal_schedule") or build_auto_goal_schedule(
-                    event_id, event.get("target_home_score", 0), event.get("target_away_score", 0)
-                )
-                if event.get("status") == "halftime":
+                if not event_id:
+                    continue
+                status = event.get("status")
+                if status in {"open", "scheduled"}:
+                    raw_kickoff = event.get("kickoff_at")
                     try:
-                        halftime_started = datetime.fromisoformat(str(event.get("halftime_started_at") or ""))
-                        if halftime_started.tzinfo is None:
-                            halftime_started = halftime_started.replace(tzinfo=timezone.utc)
+                        kickoff = datetime.fromisoformat(str(raw_kickoff)) if raw_kickoff else None
+                        if kickoff and kickoff.tzinfo is None:
+                            kickoff = kickoff.replace(tzinfo=timezone.utc)
                     except (TypeError, ValueError):
-                        halftime_started = now
-                    if (now - halftime_started).total_seconds() >= 30:
+                        kickoff = None
+                    if kickoff and now >= kickoff:
+                        started = kickoff
                         await db.events.update_one(
-                            {"id": event_id, "status": "halftime", "auto_score_enabled": True},
-                            {"$set": {"status": "live", "minute": 45, "clock_base_minute": 45, "clock_started_at": now.isoformat()}, "$unset": {"halftime_started_at": ""}},
+                            {"id": event_id, "status": status},
+                            {"$set": {"status": "live", "minute": 0, "clock_half": 1,
+                                      "clock_base_minute": 0, "clock_started_at": started.isoformat(),
+                                      "started_at": started.isoformat()}},
                         )
                     continue
 
-                minute = live_event_minute(event)
-                home_score = sum(1 for goal in schedule if goal.get("side") == "home" and int(goal.get("minute", 0)) <= minute)
-                away_score = sum(1 for goal in schedule if goal.get("side") == "away" and int(goal.get("minute", 0)) <= minute)
+                if status == "halftime":
+                    try:
+                        ht_start = datetime.fromisoformat(str(event.get("halftime_started_at") or ""))
+                        if ht_start.tzinfo is None:
+                            ht_start = ht_start.replace(tzinfo=timezone.utc)
+                    except (TypeError, ValueError):
+                        ht_start = now
+                    if (now - ht_start).total_seconds() >= 15 * 60:
+                        await db.events.update_one(
+                            {"id": event_id, "status": "halftime"},
+                            {"$set": {"status": "live", "minute": 46, "clock_half": 2,
+                                      "clock_base_minute": 46, "clock_started_at": (ht_start + timedelta(minutes=15)).isoformat(),
+                                      "second_half_started_at": (ht_start + timedelta(minutes=15)).isoformat()},
+                             "$unset": {"halftime_started_at": ""}},
+                        )
+                    continue
 
-                if minute >= 94:
+                if status != "live":
+                    continue
+                minute = live_event_minute(event)
+                half = int(event.get("clock_half", 1) or 1)
+                home_score = int(event.get("home_score", 0) or 0)
+                away_score = int(event.get("away_score", 0) or 0)
+
+                # Optional Admin-configured score simulation remains opt-in.
+                if event.get("auto_score_enabled"):
+                    schedule = event.get("auto_goal_schedule") or build_auto_goal_schedule(
+                        event_id, event.get("target_home_score", 0), event.get("target_away_score", 0)
+                    )
+                    home_score = sum(1 for goal in schedule if goal.get("side") == "home" and int(goal.get("minute", 0)) <= minute)
+                    away_score = sum(1 for goal in schedule if goal.get("side") == "away" and int(goal.get("minute", 0)) <= minute)
+
+                if half == 1 and minute >= 48:
+                    await db.events.update_one(
+                        {"id": event_id, "status": "live", "clock_half": 1},
+                        {"$set": {"home_score": home_score, "away_score": away_score,
+                                  "status": "halftime", "minute": 45, "clock_base_minute": 45,
+                                  "clock_started_at": None, "halftime_home_score": home_score,
+                                  "halftime_away_score": away_score, "halftime_started_at": now.isoformat()}},
+                    )
+                    continue
+
+                if half == 2 and minute >= 95:
                     result = "home" if home_score > away_score else "away" if away_score > home_score else "draw"
                     changed = await db.events.update_one(
-                        {"id": event_id, "status": "live", "auto_score_enabled": True},
-                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": 94, "clock_base_minute": 94, "clock_started_at": None, "status": "finished", "result": result, "finished_at": now.isoformat()}},
+                        {"id": event_id, "status": "live", "clock_half": 2},
+                        {"$set": {"home_score": home_score, "away_score": away_score,
+                                  "minute": 95, "clock_base_minute": 95, "clock_started_at": None,
+                                  "status": "finished", "result": result, "finished_at": now.isoformat()}},
                     )
                     if changed.modified_count:
                         await settle_event_bets(event_id, result)
                         await settle_ticket_event(event_id, result)
                     continue
 
-                if minute >= 45:
-                    await db.events.update_one(
-                        {"id": event_id, "status": "live", "auto_score_enabled": True},
-                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": 45, "clock_base_minute": 45, "clock_started_at": None, "status": "halftime", "halftime_home_score": home_score, "halftime_away_score": away_score, "halftime_started_at": now.isoformat()}},
-                    )
-                    continue
-
-                if int(event.get("home_score", 0) or 0) != home_score or int(event.get("away_score", 0) or 0) != away_score or int(event.get("minute", 0) or 0) != minute:
-                    await db.events.update_one(
-                        {"id": event_id, "status": "live", "auto_score_enabled": True},
-                        {"$set": {"home_score": home_score, "away_score": away_score, "minute": minute}},
-                    )
+                updates = {"minute": minute}
+                if event.get("auto_score_enabled"):
+                    updates.update({"home_score": home_score, "away_score": away_score})
+                if any(event.get(k) != v for k, v in updates.items()):
+                    await db.events.update_one({"id": event_id, "status": "live"}, {"$set": updates})
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2410,11 +2559,17 @@ def event_public(doc: dict) -> dict:
         "status": doc["status"],
         "phase": "halftime" if doc.get("status") == "halftime" else ("live" if doc.get("status") == "live" else ("paused" if doc.get("status") == "paused" else ("finished" if doc.get("status") == "finished" else "scheduled"))),
         "minute": minute,
+        "clock_half": int(doc.get("clock_half", 1) or 1),
         "score": {"home": int(doc.get("home_score", 0) or 0), "away": int(doc.get("away_score", 0) or 0)},
         "halftime_score": {"home": doc.get("halftime_home_score"), "away": doc.get("halftime_away_score")},
         "result": doc.get("result"),
         "booking_code": doc.get("booking_code") or f"NBM-{doc['id'][:8].upper()}",
         "kickoff_at": doc.get("kickoff_at"),
+        "started_at": doc.get("started_at"),
+        "clock_started_at": doc.get("clock_started_at"),
+        "halftime_started_at": doc.get("halftime_started_at"),
+        "second_half_started_at": doc.get("second_half_started_at"),
+        "finished_at": doc.get("finished_at"),
         "created_at": doc.get("created_at"),
         "home_logo_url": doc.get("home_logo_url"),
         "away_logo_url": doc.get("away_logo_url"),
@@ -2469,14 +2624,27 @@ async def get_event_crest(event_id: str, side: str):
     )
 
 
+@router.get("/winners/recent")
+async def recent_winners(limit: int = 12):
+    """Public, privacy-preserving winner ticker sourced only from settled tickets."""
+    safe_limit = max(1, min(int(limit), 30))
+    docs = await db.tickets.find({"status": "won", "payout": {"$gt": 0}}).sort("settled_at", -1).limit(safe_limit).to_list(safe_limit)
+    return [{
+        "id": str(doc.get("id") or doc.get("_id")),
+        "label": "Verified winner",
+        "payout": round(float(doc.get("payout", 0) or 0), 2),
+        "settled_at": doc.get("settled_at") or doc.get("created_at"),
+    } for doc in docs]
+
+
 @router.get("/events")
 async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
                       status: Optional[str] = "open", limit: int = 40, skip: int = 0):
     query = {}
-    if status in ("open", "live", "paused", "finished", "cancelled"):
+    if status in ("open", "scheduled", "live", "paused", "finished", "cancelled"):
         query["status"] = status
     elif status == "all":
-        query["status"] = {"$in": ["open", "live", "paused", "finished", "cancelled"]}
+        query["status"] = {"$in": ["open", "scheduled", "live", "paused", "finished", "cancelled"]}
     if sport and sport != "all":
         query["sport"] = sport
     if q:
@@ -2520,6 +2688,9 @@ async def create_event(body: EventInput, staff: dict = Depends(require_permissio
         "odds_away": body.odds_away,
         "status": "open",
         "minute": 0,
+        "clock_half": 1,
+        "clock_base_minute": 0,
+        "clock_started_at": None,
         "home_score": 0,
         "away_score": 0,
         "auto_score_enabled": bool(body.auto_score_enabled),
