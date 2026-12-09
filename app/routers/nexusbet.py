@@ -909,7 +909,7 @@ def bet_public(doc: dict, event: Optional[dict] = None) -> dict:
     }
 
 
-CORRECT_SCORE_OPTIONS = {"0-0","1-0","0-1","1-1","2-0","0-2","2-1","1-2","2-2","3-0","0-3","3-1","1-3","3-2","2-3","3-3"}
+CORRECT_SCORE_OPTIONS = {"0-0","1-0","0-1","1-1","2-0","0-2","2-1","1-2","2-2","3-0","0-3","3-1","1-3","3-2","2-3","3-3","4-0","4-1","4-2","4-3","4-4","0-4","1-4","2-4","3-4"}
 def _poisson(n: int, lam: float) -> float:
     import math
     return math.exp(-lam) * (lam ** n) / math.factorial(n)
@@ -928,7 +928,10 @@ def _fixture_market_price(event: dict, selection: str) -> float:
     lh, la = _goal_lambdas(event); margin = 1.08
     if selection in CORRECT_SCORE_OPTIONS:
         h, a = map(int, selection.split("-")); prob = _poisson(h, lh) * _poisson(a, la)
-        return round(max(2.8, min(80.0, margin / max(prob, 0.0001))), 2)
+        # Keep the full fixture-specific Poisson price instead of capping
+        # every unlikely score at the same value. Prices therefore vary with
+        # each match's home/away strength and remain consistent at placement.
+        return round(max(2.8, margin / max(prob, 1e-12)), 2)
     if selection.startswith(("over_", "under_")):
         line = float(selection.split("_")[1]); threshold = int(line)
         over = sum(_poisson(h,lh)*_poisson(a,la) for h in range(6) for a in range(6) if h+a > threshold)
