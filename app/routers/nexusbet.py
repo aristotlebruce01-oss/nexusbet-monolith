@@ -2690,12 +2690,20 @@ async def auto_score_scheduler():
                     continue
 
                 if status == "halftime":
+                    raw_ht_start = event.get("halftime_started_at")
                     try:
-                        ht_start = datetime.fromisoformat(str(event.get("halftime_started_at") or ""))
+                        ht_start = datetime.fromisoformat(str(raw_ht_start or ""))
                         if ht_start.tzinfo is None:
                             ht_start = ht_start.replace(tzinfo=timezone.utc)
                     except (TypeError, ValueError):
+                        # Repair legacy/malformed HT records once. Without persisting
+                        # this anchor, resetting it to `now` on every 5s scheduler
+                        # pass would keep those matches in HT forever.
                         ht_start = now
+                        await db.events.update_one(
+                            {"id": event_id, "status": "halftime", "halftime_started_at": raw_ht_start},
+                            {"$set": {"halftime_started_at": ht_start.isoformat()}},
+                        )
                     if (now - ht_start).total_seconds() >= 15 * 60:
                         await db.events.update_one(
                             {"id": event_id, "status": "halftime"},
@@ -2900,7 +2908,7 @@ async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
     if status in ("open", "scheduled", "live", "paused", "finished", "cancelled"):
         query["status"] = status
     elif status == "all":
-        query["status"] = {"$in": ["open", "scheduled", "live", "paused", "finished", "cancelled"]}
+        query["status"] = {"$in": ["open", "scheduled", "live", "halftime", "paused", "finished", "cancelled"]}
     if sport and sport != "all":
         query["sport"] = sport
     if q:
