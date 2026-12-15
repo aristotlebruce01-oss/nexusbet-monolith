@@ -929,10 +929,10 @@ def _fixture_market_price(event: dict, selection: str) -> float:
     lh, la = _goal_lambdas(event); margin = 1.08
     if selection in CORRECT_SCORE_OPTIONS:
         h, a = map(int, selection.split("-")); prob = _poisson(h, lh) * _poisson(a, la)
-        # Keep the full fixture-specific Poisson price instead of capping
-        # every unlikely score at the same value. Prices therefore vary with
-        # each match's home/away strength and remain consistent at placement.
-        return round(max(2.8, margin / max(prob, 1e-12)), 2)
+        # Preserve fixture-specific Poisson pricing, but enforce the same
+        # maximum accepted by the frontend so the API cannot expose or accept
+        # an excessive Correct Score price.
+        return round(min(250.0, max(2.8, margin / max(prob, 1e-12))), 2)
     if selection.startswith(("over_", "under_")):
         line = float(selection.split("_")[1]); threshold = int(line)
         over = sum(_poisson(h,lh)*_poisson(a,la) for h in range(6) for a in range(6) if h+a > threshold)
@@ -1580,6 +1580,7 @@ def txn_public(d: dict) -> dict:
         "review_reason": d.get("review_reason"), "destination": d.get("destination"),
         "payout_status": d.get("payout_status"), "payout_id": d.get("payout_id"),
         "payout_error": d.get("payout_error"),
+        "withdrawal_stages": d.get("withdrawal_stages"),
         "sender_name": d.get("sender_name"), "sender_phone": d.get("sender_phone"),
         "sender_account_name": d.get("sender_account_name"), "transaction_reference": d.get("transaction_reference"),
         "proof_data_url": d.get("proof_data_url"), "audit_history": d.get("audit_history", []),
@@ -1604,7 +1605,7 @@ async def wallet_status(user: dict = Depends(get_current_user)):
     deposits_remaining = 0 if is_staff else max(0, deposits_required - deposit_count)
     can_withdraw = fresh.get("balance", 0.0) >= s["min_withdrawal"] and deposits_remaining == 0
     reserved = await db.transactions.aggregate([
-        {"$match": {"user_id": str(user["_id"]), "type": "withdrawal", "status": {"$in": ["pending", "processing"]}}},
+        {"$match": {"user_id": str(user["_id"]), "type": "withdrawal", "status": {"$in": ["pending", "processing", "approved"]}}},
         {"$group": {"_id": None, "amount": {"$sum": "$amount"}}},
     ]).to_list(1)
     reserved_balance = round((reserved[0]["amount"] if reserved else 0.0), 2)
@@ -2127,6 +2128,13 @@ async def withdraw(body: WithdrawInput, user: dict = Depends(get_current_user)):
         "id": str(uuid.uuid4()), "reference": f"NB-W-{uuid.uuid4().hex[:10].upper()}", "user_id": str(user["_id"]), "type": "withdrawal",
         "amount": round(body.amount, 2), "method": body.method,
         "destination": destination, "phone_number": body.phone_number, "status": "pending", "created_at": datetime.now(timezone.utc).isoformat(),
+        # Sequential internal review milestones. These are administrative
+        # approvals only; customers are never asked to pay a fee to unlock a stage.
+        "withdrawal_stages": {
+            "1": {"status": "pending", "approved_at": None, "approved_by": None},
+            "2": {"status": "locked", "approved_at": None, "approved_by": None},
+            "3": {"status": "locked", "approved_at": None, "approved_by": None},
+        },
     }
     try:
         await db.transactions.insert_one(txn)
@@ -2484,19 +2492,12 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
             await session.end_session()
         return {"ok": True, "status": "approved", "credited_amount": round(float(amount) + bonus_amount, 2), "bonus_amount": round(bonus_amount, 2)}
 
-    # PayMultiGateway documentation does not currently define a payout-creation API.
-    # Admin approval records the manual settlement workflow; it does not send a provider payout.
+    # Withdrawal approval must follow the three persistent administrative
+    # review milestones. The legacy one-click approval route is intentionally
+    # blocked so it cannot bypass stage 1 -> stage 2 -> stage 3.
     if action == "approve":
-        result = await db.transactions.update_one(
-            {"id": transaction_id, "type": "withdrawal", "status": "pending"},
-            {"$set": {"status": "approved", "payout_status": "manual_settlement_required",
-                      "reviewed_at": reviewed_at, "reviewed_by": str(staff["_id"]), "review_reason": reason},
-             "$push": {"audit_history": audit_entry}},
-        )
-        if result.modified_count != 1:
-            raise HTTPException(status_code=409, detail="Withdrawal was already reviewed")
-        await db.audit_logs.insert_one({"type": "withdrawal", "action": "approved_for_manual_settlement", "transaction_id": transaction_id, "user_id": user_id, "amount": float(amount), "reviewed_by": str(staff["_id"]), "at": reviewed_at})
-        return {"ok": True, "status": "approved", "payout_status": "manual_settlement_required", "message": "Withdrawal approved. Complete the payout through your configured settlement account then record it as paid."}
+        raise HTTPException(status_code=409, detail="Approve withdrawal stages sequentially using the stage approval endpoint.")
+
 
     result = await db.transactions.update_one(
         {"id": transaction_id, "type": "withdrawal", "status": "pending"},
@@ -2507,6 +2508,88 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
     # Withdrawal amounts are deducted at request time; return them once on rejection.
     await db.users.update_one({"_id": ObjectId(user_id)}, {"$inc": {"balance": float(amount)}})
     return {"ok": True, "status": "rejected"}
+
+
+@router.post("/admin/transactions/{transaction_id}/stages/{stage_number}/approve")
+async def approve_withdrawal_stage(transaction_id: str, stage_number: int, staff: dict = Depends(require_admin)):
+    """Persist one sequential admin approval milestone for a withdrawal.
+
+    Stage approvals are internal controls, not customer-paid charges. A stage
+    cannot be approved until the preceding stage is approved. Completing stage
+    3 moves the withdrawal to approved/manual-settlement-required.
+    """
+    if stage_number not in (1, 2, 3):
+        raise HTTPException(status_code=400, detail="Stage number must be 1, 2, or 3")
+
+    txn = await db.transactions.find_one({"id": transaction_id, "type": "withdrawal"})
+    if not txn:
+        raise HTTPException(status_code=404, detail="Withdrawal not found")
+    if txn.get("status") != "pending":
+        raise HTTPException(status_code=409, detail="Only a pending withdrawal can have its stages approved")
+
+    # Migrate older withdrawal records safely on first stage review.
+    if not isinstance(txn.get("withdrawal_stages"), dict):
+        initial_stages = {
+            "1": {"status": "pending", "approved_at": None, "approved_by": None},
+            "2": {"status": "locked", "approved_at": None, "approved_by": None},
+            "3": {"status": "locked", "approved_at": None, "approved_by": None},
+        }
+        await db.transactions.update_one(
+            {"id": transaction_id, "type": "withdrawal", "withdrawal_stages": {"$exists": False}},
+            {"$set": {"withdrawal_stages": initial_stages}},
+        )
+        txn = await db.transactions.find_one({"id": transaction_id, "type": "withdrawal"})
+
+    stages = txn.get("withdrawal_stages") or {}
+    current = stages.get(str(stage_number)) or {}
+    if current.get("status") == "approved":
+        raise HTTPException(status_code=409, detail=f"Stage {stage_number} has already been approved")
+    if current.get("status") == "locked":
+        raise HTTPException(status_code=409, detail=f"Stage {stage_number} is locked until Stage {stage_number - 1} is approved")
+    if stage_number > 1 and (stages.get(str(stage_number - 1)) or {}).get("status") != "approved":
+        raise HTTPException(status_code=409, detail=f"Stage {stage_number} cannot be approved before Stage {stage_number - 1}")
+
+    now = datetime.now(timezone.utc).isoformat()
+    update_fields = {
+        f"withdrawal_stages.{stage_number}.status": "approved",
+        f"withdrawal_stages.{stage_number}.approved_at": now,
+        f"withdrawal_stages.{stage_number}.approved_by": str(staff["_id"]),
+    }
+    if stage_number < 3:
+        update_fields[f"withdrawal_stages.{stage_number + 1}.status"] = "pending"
+    else:
+        update_fields.update({"status": "approved", "payout_status": "manual_settlement_required", "reviewed_at": now, "reviewed_by": str(staff["_id"])})
+
+    # Conditional write prevents two admins racing to approve the same stage,
+    # and verifies the previous stage is still approved at commit time.
+    filter_doc = {"id": transaction_id, "type": "withdrawal", "status": "pending",
+                  f"withdrawal_stages.{stage_number}.status": "pending"}
+    if stage_number > 1:
+        filter_doc[f"withdrawal_stages.{stage_number - 1}.status"] = "approved"
+    result = await db.transactions.update_one(
+        filter_doc,
+        {"$set": update_fields,
+         "$push": {"audit_history": {"action": f"stage_{stage_number}_approved", "reviewed_at": now, "reviewed_by": str(staff["_id"]), "reason": ""}}},
+    )
+    if result.modified_count != 1:
+        raise HTTPException(status_code=409, detail="Withdrawal stage changed or was already reviewed; refresh and try again")
+
+    await db.audit_logs.insert_one({
+        "type": "withdrawal", "action": f"stage_{stage_number}_approved", "transaction_id": transaction_id,
+        "user_id": txn.get("user_id"), "amount": txn.get("amount"), "stage": stage_number,
+        "reviewed_by": str(staff["_id"]), "at": now,
+    })
+    next_stage = stage_number + 1 if stage_number < 3 else None
+    return {
+        "ok": True,
+        "stage": stage_number,
+        "stage_status": "approved",
+        "next_stage": next_stage,
+        "next_stage_status": "pending" if next_stage else None,
+        "withdrawal_status": "approved" if stage_number == 3 else "pending",
+        "payout_status": "manual_settlement_required" if stage_number == 3 else None,
+        "message": ("All review stages approved. Complete the payout through the configured settlement account, then mark it paid." if stage_number == 3 else f"Stage {stage_number} approved. Stage {next_stage} is now available for admin review."),
+    }
 
 
 @router.post("/admin/transactions/{transaction_id}/mark-paid")
