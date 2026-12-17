@@ -1662,6 +1662,8 @@ async def _velopay_request(payload: dict) -> dict:
         message = body.get("error") or body.get("message") or "VeloPay rejected the payment request."
         logging.getLogger(__name__).error("VeloPay rejected payment: http=%s body=%s", response.status_code, str(body)[:1000])
         raise HTTPException(status_code=502, detail=str(message)[:300])
+    # Keep response metadata for safe diagnostics in the deposit handler.
+    body["_http_status"] = response.status_code
     return body
 
 async def _complete_velopay_deposit(
@@ -1858,15 +1860,41 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         )
         raise
 
+    # VeloPay's documented success response is {"payment": {"payment_ref", "checkout_url"}},
+    # but tolerate equivalent wrappers/field names used by deployed API versions.
+    data_block = result.get("data") if isinstance(result.get("data"), dict) else {}
     payment = result.get("payment") if isinstance(result.get("payment"), dict) else {}
-    payment_ref = str(payment.get("payment_ref") or "").strip()
-    checkout_url = str(payment.get("checkout_url") or "").strip()
+    if not payment and isinstance(data_block.get("payment"), dict):
+        payment = data_block.get("payment")
+    if not payment and data_block:
+        payment = data_block
+    if not payment:
+        payment = result
+
+    payment_ref = str(
+        payment.get("payment_ref") or payment.get("payment_reference") or payment.get("transaction_ref") or ""
+    ).strip()
+    checkout_url = str(
+        payment.get("checkout_url") or payment.get("payment_url") or payment.get("authorization_url") or ""
+    ).strip()
+    fallback_link = str(payment.get("fallback_link") or result.get("fallback_link") or "").strip()
+    # VeloPay's documentation explicitly provides fallback_link as a direct payment link
+    # when the normal checkout session cannot be reached.
+    if not checkout_url and fallback_link:
+        checkout_url = fallback_link
+
     if not payment_ref or not checkout_url:
+        logging.getLogger(__name__).error(
+            "VeloPay returned an incomplete success response: http=%s top_level_keys=%s "
+            "payment_keys=%s data_keys=%s has_payment_ref=%s has_checkout_url=%s has_fallback_link=%s",
+            getattr(result, "_http_status", "unknown"), sorted(result.keys()), sorted(payment.keys()),
+            sorted(data_block.keys()), bool(payment_ref), bool(checkout_url), bool(fallback_link),
+        )
         await db.transactions.update_one(
             {"id": internal_id, "status": "initiating"},
             {"$set": {"status": "review_required", "provider_status": "incomplete_gateway_response"}},
         )
-        raise HTTPException(status_code=502, detail="VeloPay did not return the required payment reference and checkout URL.")
+        raise HTTPException(status_code=502, detail="VeloPay returned an unexpected payment response. Check Render logs for response field diagnostics.")
     await db.transactions.update_one(
         {"id": internal_id, "status": "initiating"},
         {"$set": {"gateway_payment_id": payment_ref, "gateway_reference": payment_ref,
