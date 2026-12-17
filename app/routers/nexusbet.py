@@ -1673,10 +1673,21 @@ async def _complete_velopay_deposit(
     merchant_reference: Optional[str] = None,
     payment_data: Optional[dict] = None,
 ):
-    query = {"type": "deposit", "gateway": "velopay", "reference": merchant_reference}
-    if not merchant_reference:
-        query = {"type": "deposit", "gateway": "velopay", "gateway_payment_id": payment_ref}
-    txn = await db.transactions.find_one(query)
+    # Match by the merchant reference first, but tolerate provider payloads that
+    # identify the payment only by VeloPay's payment reference.
+    reference_candidates = []
+    for candidate in (merchant_reference, payment_ref):
+        candidate = str(candidate or "").strip()
+        if candidate and candidate not in reference_candidates:
+            reference_candidates.append(candidate)
+    txn = None
+    if reference_candidates:
+        txn = await db.transactions.find_one({
+            "type": "deposit", "gateway": "velopay",
+            "$or": ([{"reference": value} for value in reference_candidates]
+                    + [{"gateway_payment_id": value} for value in reference_candidates]
+                    + [{"gateway_reference": value} for value in reference_candidates]),
+        })
     if not txn:
         logging.getLogger(__name__).warning("VeloPay success event has no matching NexusBet deposit: %s", payment_ref)
         return False
@@ -1951,17 +1962,64 @@ async def velopay_webhook(request: Request):
     except (ValueError, UnicodeDecodeError):
         raise HTTPException(status_code=400, detail="Invalid VeloPay webhook payload.")
 
-    event_type = str(event.get("event") or "").strip().lower()
-    data = event.get("data") if isinstance(event.get("data"), dict) else {}
-    payment_ref = str(data.get("payment_ref") or "").strip()
-    merchant_reference = str(data.get("merchant_reference") or data.get("reference") or "").strip()
-    state = str(data.get("status") or "").strip().lower()
-    # The supplied sample webhook has no event ID. Hash the exact signed body
-    # to make repeated delivery of the same event idempotent.
+    # VeloPay sends both the JSON event field and X-VeloPay-Event.
+    # Prefer the signed body, but accept the documented header as a fallback.
+    event_type = str(
+        event.get("event") or event.get("type")
+        or request.headers.get("X-VeloPay-Event", "")
+    ).strip().lower()
+    raw_data = event.get("data") if isinstance(event.get("data"), dict) else event
+    nested_payment = raw_data.get("payment") if isinstance(raw_data.get("payment"), dict) else {}
+    # Support both documented {event, data:{...}} notifications and variants
+    # that wrap payment fields one level deeper under data.payment.
+    data = {**raw_data, **nested_payment}
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    payment_ref = str(
+        data.get("payment_ref") or data.get("payment_reference")
+        or data.get("gateway_payment_id") or data.get("id") or ""
+    ).strip()
+    # VeloPay's documented webhook shape is data.merchant_reference (our
+    # NexusBet order ID) and data.reference (VeloPay's payment ID).
+    merchant_reference = str(
+        data.get("merchant_reference") or data.get("order_reference")
+        or metadata.get("nexusbet_reference") or ""
+    ).strip()
+    if not payment_ref:
+        payment_ref = str(
+            data.get("reference") or data.get("payment_ref")
+            or data.get("payment_reference") or data.get("gateway_payment_id") or ""
+        ).strip()
+    if not merchant_reference and not payment_ref:
+        logging.getLogger(__name__).error(
+            "VeloPay webhook missing both order and provider references: event=%s data_keys=%s",
+            event_type, sorted(data.keys()),
+        )
+    state = str(data.get("status") or event.get("status") or "").strip().lower()
+    logging.getLogger(__name__).info(
+        "VeloPay webhook received: event=%s status=%s merchant_reference=%s provider_reference=%s currency=%s amount=%s",
+        event_type, state, merchant_reference[:100], payment_ref[:100],
+        str(data.get("currency") or ""), str(data.get("amount", "")),
+    )
+    success_states = ("success", "successful", "succeeded", "completed", "paid")
+    failed_states = ("failed", "failure", "canceled", "cancelled", "rejected", "expired")
+
     event_id = str(event.get("id") or hashlib.sha256(raw).hexdigest())
     existing = await db.velopay_webhook_events.find_one({"event_id": event_id})
     if existing and existing.get("processing_status") == "processed":
-        return {"received": True, "duplicate": True}
+        # Older versions marked events processed even when wallet settlement failed.
+        # Only short-circuit a duplicate when the matching deposit is truly credited.
+        existing_txn = await db.transactions.find_one({
+            "type": "deposit", "gateway": "velopay",
+            "$or": ([{"reference": value} for value in (merchant_reference, payment_ref) if value]
+                    + [{"gateway_payment_id": value} for value in (merchant_reference, payment_ref) if value]
+                    + [{"gateway_reference": value} for value in (merchant_reference, payment_ref) if value]),
+        })
+        if existing_txn and (existing_txn.get("credited") or existing_txn.get("status") == "credited"):
+            return {"received": True, "duplicate": True, "credited": True}
+        await db.velopay_webhook_events.update_one(
+            {"event_id": event_id},
+            {"$set": {"processing_status": "retrying_unsettled_event", "retry_started_at": datetime.now(timezone.utc).isoformat()}},
+        )
     if not existing:
         try:
             await db.velopay_webhook_events.insert_one({
@@ -1973,22 +2031,67 @@ async def velopay_webhook(request: Request):
                 raise
             existing = await db.velopay_webhook_events.find_one({"event_id": event_id})
             if existing and existing.get("processing_status") == "processed":
-                return {"received": True, "duplicate": True}
+                existing_txn = await db.transactions.find_one({
+                    "type": "deposit", "gateway": "velopay",
+                    "$or": ([{"reference": value} for value in (merchant_reference, payment_ref) if value]
+                            + [{"gateway_payment_id": value} for value in (merchant_reference, payment_ref) if value]
+                            + [{"gateway_reference": value} for value in (merchant_reference, payment_ref) if value]),
+                })
+                if existing_txn and (existing_txn.get("credited") or existing_txn.get("status") == "credited"):
+                    return {"received": True, "duplicate": True, "credited": True}
 
-    if event_type == "payment.success" or state in ("success", "succeeded"):
+    if event_type in ("payment.success", "payment.succeeded", "transaction.success") or state in success_states:
+        amount_minor = -1
         try:
-            amount_minor = int(round(float(data.get("amount")) * 100))
-        except (TypeError, ValueError):
+            if data.get("amount_minor") is not None:
+                amount_minor = int(data.get("amount_minor"))
+            elif data.get("amount_pesewas") is not None:
+                amount_minor = int(data.get("amount_pesewas"))
+            else:
+                amount_value = data.get("amount", data.get("paid_amount", data.get("requested_amount")))
+                amount_minor = int(round(float(amount_value) * 100))
+        except (TypeError, ValueError, OverflowError):
             amount_minor = -1
-        await _complete_velopay_deposit(
-            payment_ref, amount_minor, str(data.get("currency") or "GHS"),
-            merchant_reference=merchant_reference, payment_data=data,
-        )
-    elif event_type in ("payment.failed", "payment.canceled", "payment.cancelled") or state in ("failed", "canceled", "cancelled"):
+
+        try:
+            credited = await _complete_velopay_deposit(
+                payment_ref, amount_minor, str(data.get("currency") or "GHS"),
+                merchant_reference=merchant_reference, payment_data=data,
+            )
+        except Exception:
+            await db.velopay_webhook_events.update_one(
+                {"event_id": event_id},
+                {"$set": {"processing_status": "retryable_error", "last_error_at": datetime.now(timezone.utc).isoformat()}},
+            )
+            logging.getLogger(__name__).exception(
+                "VeloPay webhook settlement raised an error: event=%s merchant_reference=%s payment_ref=%s",
+                event_type, merchant_reference[:100], payment_ref[:100],
+            )
+            raise HTTPException(status_code=503, detail="Payment confirmation could not be settled yet; please retry the webhook.")
+
+        if not credited:
+            await db.velopay_webhook_events.update_one(
+                {"event_id": event_id},
+                {"$set": {"processing_status": "retryable_unsettled", "last_attempt_at": datetime.now(timezone.utc).isoformat()}},
+            )
+            logging.getLogger(__name__).error(
+                "VeloPay success webhook was not credited; event=%s merchant_reference=%s payment_ref=%s amount_minor=%s currency=%s",
+                event_type, merchant_reference[:100], payment_ref[:100], amount_minor, str(data.get("currency") or "GHS"),
+            )
+            # Do not acknowledge an uncredited success as processed. VeloPay can retry,
+            # and the idempotent wallet-credit guard prevents duplicate credits.
+            raise HTTPException(status_code=503, detail="Payment confirmed by provider but wallet settlement is pending; retry required.")
+
+    elif event_type in ("payment.failed", "payment.canceled", "payment.cancelled", "transaction.failed") or state in failed_states:
+        failure_refs = [v for v in (merchant_reference, payment_ref) if v]
         await db.transactions.update_one(
-            {"type": "deposit", "gateway": "velopay", "reference": merchant_reference,
+            {"type": "deposit", "gateway": "velopay",
+             "$or": ([{"reference": v} for v in failure_refs]
+                     + [{"gateway_payment_id": v} for v in failure_refs]
+                     + [{"gateway_reference": v} for v in failure_refs]),
              "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing"]}},
-            {"$set": {"status": "failed", "provider_status": state or event_type}},
+            {"$set": {"status": "failed", "provider_status": state or event_type,
+                      "provider_reference": payment_ref}},
         )
     elif event_type == "payment.reversed" or state == "reversed":
         reversed_txn = await db.transactions.find_one({
@@ -2010,11 +2113,12 @@ async def velopay_webhook(request: Request):
                 {"id": reversed_txn["id"], "credited": {"$ne": True}},
                 {"$set": {"status": "failed", "provider_status": "reversed"}},
             )
+
     await db.velopay_webhook_events.update_one(
         {"event_id": event_id},
         {"$set": {"processing_status": "processed", "processed_at": datetime.now(timezone.utc).isoformat()}},
     )
-    return {"received": True}
+    return {"received": True, "credited": event_type in ("payment.success", "payment.succeeded", "transaction.success") or state in success_states}
 
 
 @router.post("/wallet/deposit/manual")
