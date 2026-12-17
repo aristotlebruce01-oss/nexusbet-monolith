@@ -1871,8 +1871,10 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     if not payment:
         payment = result
 
+    # VeloPay's live response uses payment.reference (not payment.payment_ref).
     payment_ref = str(
-        payment.get("payment_ref") or payment.get("payment_reference") or payment.get("transaction_ref") or ""
+        payment.get("reference") or payment.get("payment_ref") or payment.get("payment_reference")
+        or payment.get("transaction_ref") or ""
     ).strip()
     checkout_url = str(
         payment.get("checkout_url") or payment.get("payment_url") or payment.get("authorization_url") or ""
@@ -1887,7 +1889,7 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         logging.getLogger(__name__).error(
             "VeloPay returned an incomplete success response: http=%s top_level_keys=%s "
             "payment_keys=%s data_keys=%s has_payment_ref=%s has_checkout_url=%s has_fallback_link=%s",
-            getattr(result, "_http_status", "unknown"), sorted(result.keys()), sorted(payment.keys()),
+            result.get("_http_status", "unknown"), sorted(result.keys()), sorted(payment.keys()),
             sorted(data_block.keys()), bool(payment_ref), bool(checkout_url), bool(fallback_link),
         )
         await db.transactions.update_one(
