@@ -1834,6 +1834,10 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     payload = {
         "amount": round(float(body.amount), 2),
         "currency": "GHS",
+        # VeloPay's docs use merchant_reference in the create-payment example,
+        # while its live validator requires `reference`. Send both with the
+        # same unique value so either contract is satisfied.
+        "reference": merchant_reference,
         "merchant_reference": merchant_reference,
         "description": f"NexusBet deposit {merchant_reference}",
         "customer": customer,
@@ -1920,7 +1924,7 @@ async def velopay_webhook(request: Request):
     event_type = str(event.get("event") or "").strip().lower()
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
     payment_ref = str(data.get("payment_ref") or "").strip()
-    merchant_reference = str(data.get("merchant_reference") or "").strip()
+    merchant_reference = str(data.get("merchant_reference") or data.get("reference") or "").strip()
     state = str(data.get("status") or "").strip().lower()
     # The supplied sample webhook has no event ID. Hash the exact signed body
     # to make repeated delivery of the same event idempotent.
