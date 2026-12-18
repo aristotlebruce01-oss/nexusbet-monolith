@@ -592,6 +592,16 @@ def public_payment_methods(settings: dict, include_inactive: bool = False) -> li
     return methods
 
 
+def normalize_kickoff_utc(value: Optional[datetime]) -> Optional[str]:
+    """Persist Admin-entered kickoff instants as UTC ISO timestamps."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        # Naive API timestamps are treated as Ghana time (UTC+00:00 year-round).
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 # ------------------------------------------------------------------ models
 class RegisterInput(BaseModel):
     name: str = Field(min_length=1, max_length=40)
@@ -613,7 +623,7 @@ class EventInput(BaseModel):
     odds_home: float = Field(gt=1.0, le=1000)
     odds_draw: Optional[float] = Field(default=None, gt=1.0, le=1000)
     odds_away: float = Field(gt=1.0, le=1000)
-    kickoff_at: Optional[datetime] = None
+    kickoff_at: datetime
     home_logo_url: Optional[str] = Field(default=None, max_length=2_800_000)
     away_logo_url: Optional[str] = Field(default=None, max_length=2_800_000)
     auto_score_enabled: bool = False
@@ -911,7 +921,38 @@ def bet_public(doc: dict, event: Optional[dict] = None) -> dict:
     }
 
 
-CORRECT_SCORE_OPTIONS = {"0-0","1-0","0-1","1-1","2-0","0-2","2-1","1-2","2-2","3-0","0-3","3-1","1-3","3-2","2-3","3-3","4-0","4-1","4-2","4-3","4-4","0-4","1-4","2-4","3-4"}
+# Keep the backend Correct Score market aligned with the frontend 0-0 through 6-6 grid.
+CORRECT_SCORE_OPTIONS = {f"{home}-{away}" for home in range(7) for away in range(7)}
+
+
+def _correct_score_prices(event: dict) -> dict:
+    """Price every displayed correct score consistently, with only one 250.00 ceiling."""
+    lh, la = _goal_lambdas(event)
+    margin = 1.08
+    rows = []
+    for home in range(7):
+        for away in range(7):
+            probability = _poisson(home, lh) * _poisson(away, la)
+            raw_price = margin / max(probability, 1e-12)
+            rows.append((home, away, raw_price))
+
+    # When several very unlikely outcomes exceed the market ceiling, rank them
+    # deterministically so only the rarest outcome receives exactly 250.00.
+    capped = sorted(
+        (row for row in rows if row[2] >= 250.0),
+        key=lambda row: (-row[2], row[0], row[1]),
+    )
+    capped_prices = {
+        f"{home}-{away}": round(250.0 - index * 0.01, 2)
+        for index, (home, away, _raw) in enumerate(capped)
+    }
+    prices = {}
+    for home, away, raw_price in rows:
+        selection = f"{home}-{away}"
+        prices[selection] = capped_prices.get(
+            selection, round(max(2.8, raw_price), 2)
+        )
+    return prices
 def _poisson(n: int, lam: float) -> float:
     import math
     return math.exp(-lam) * (lam ** n) / math.factorial(n)
@@ -929,11 +970,7 @@ def _fixture_market_price(event: dict, selection: str) -> float:
     import re
     lh, la = _goal_lambdas(event); margin = 1.08
     if selection in CORRECT_SCORE_OPTIONS:
-        h, a = map(int, selection.split("-")); prob = _poisson(h, lh) * _poisson(a, la)
-        # Preserve fixture-specific Poisson pricing, but enforce the same
-        # maximum accepted by the frontend so the API cannot expose or accept
-        # an excessive Correct Score price.
-        return round(min(250.0, max(2.8, margin / max(prob, 1e-12))), 2)
+        return _correct_score_prices(event)[selection]
     if selection.startswith(("over_", "under_")):
         line = float(selection.split("_")[1]); threshold = int(line)
         over = sum(_poisson(h,lh)*_poisson(a,la) for h in range(6) for a in range(6) if h+a > threshold)
@@ -1168,13 +1205,31 @@ async def control_event(event_id: str, body: EventControlInput, staff: dict = De
     # Start Live always starts a fresh 95-minute real-time clock. Score changes
     # made by Admin before/while live are preserved.
     if requested_status == "live":
-        # Resume from a paused minute; a fresh match starts at minute 1.
+        now_utc = datetime.now(timezone.utc)
+        # A newly scheduled fixture must never be manually started ahead of its
+        # Admin-selected kickoff. If already due, anchor its clock to that exact
+        # instant so a delayed request cannot shift the match's real-time clock.
+        if current.get("status") in {"open", "scheduled"} and current.get("kickoff_at"):
+            try:
+                scheduled_kickoff = datetime.fromisoformat(str(current["kickoff_at"]).replace("Z", "+00:00"))
+                if scheduled_kickoff.tzinfo is None:
+                    scheduled_kickoff = scheduled_kickoff.replace(tzinfo=timezone.utc)
+                scheduled_kickoff = scheduled_kickoff.astimezone(timezone.utc)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=409, detail="This fixture has an invalid kickoff time. Edit and save its scheduled time.")
+            if now_utc < scheduled_kickoff:
+                raise HTTPException(status_code=409, detail="This match will start automatically at its scheduled Ghana kickoff time.")
+            start_anchor = scheduled_kickoff
+        else:
+            start_anchor = now_utc
+
         resume_minute = int(current.get("minute", 0) or 0) if current.get("status") == "paused" else 0
         half = 2 if resume_minute >= 45 or current.get("status") == "halftime" else 1
         values["minute"] = max(46, resume_minute) if half == 2 else max(0, resume_minute)
         values["clock_half"] = half
         values["clock_base_minute"] = values["minute"]
-        values["clock_started_at"] = datetime.now(timezone.utc).isoformat()
+        values["clock_started_at"] = start_anchor.isoformat()
+        values["started_at"] = start_anchor.isoformat()
         values.pop("result", None)
 
     if requested_status == "halftime":
@@ -2552,24 +2607,32 @@ def live_event_minute(doc: dict) -> int:
 
 
 def build_auto_goal_schedule(event_id: str, home_goals: int, away_goals: int) -> list:
-    """Create a deterministic, spread-out goal plan between minutes 7 and 90."""
-    total = max(0, min(10, int(home_goals or 0)) + min(10, int(away_goals or 0)))
-    if total == 0:
+    """Create a deterministic goal plan distributed across both match halves."""
+    home_count = max(0, min(10, int(home_goals or 0)))
+    away_count = max(0, min(10, int(away_goals or 0)))
+    labels = ["home"] * home_count + ["away"] * away_count
+    if not labels:
         return []
-    labels = ["home"] * max(0, min(10, int(home_goals or 0))) + ["away"] * max(0, min(10, int(away_goals or 0)))
+
     seed = int(hashlib.sha256(str(event_id).encode("utf-8")).hexdigest()[:8], 16)
     rng = random.Random(seed)
     rng.shuffle(labels)
-    previous = 4
-    schedule = []
-    for index, side in enumerate(labels):
-        ideal = 7 + round(index * 82 / (total + 1))
-        minute = max(previous + 3, min(88, ideal + rng.randint(-2, 2)))
-        if 43 <= minute <= 47:
-            minute = 42 if previous < 42 else 48
-        schedule.append({"minute": minute, "side": side})
-        previous = minute
-    return sorted(schedule, key=lambda item: item["minute"])
+
+    total = len(labels)
+    # For two or more goals, reserve at least one for each half. A single
+    # goal is assigned to either half deterministically, rather than always HT.
+    first_count = (1 if rng.random() < 0.5 else 0) if total == 1 else (total + 1) // 2
+    first_labels, second_labels = labels[:first_count], labels[first_count:]
+
+    def spread_goals(goal_labels: list, start_minute: int, end_minute: int) -> list:
+        if not goal_labels:
+            return []
+        chosen = sorted(rng.sample(range(start_minute, end_minute + 1), len(goal_labels)))
+        return [{"minute": minute, "side": side} for minute, side in zip(chosen, goal_labels)]
+
+    schedule = spread_goals(first_labels, 6, 42)
+    schedule.extend(spread_goals(second_labels, 50, 88))
+    return sorted(schedule, key=lambda item: (item["minute"], item["side"]))
 
 
 async def auto_score_scheduler():
@@ -2590,7 +2653,7 @@ async def auto_score_scheduler():
                 if status in {"open", "scheduled"}:
                     raw_kickoff = event.get("kickoff_at")
                     try:
-                        kickoff = datetime.fromisoformat(str(raw_kickoff)) if raw_kickoff else None
+                        kickoff = datetime.fromisoformat(str(raw_kickoff).replace("Z", "+00:00")) if raw_kickoff else None
                         if kickoff and kickoff.tzinfo is None:
                             kickoff = kickoff.replace(tzinfo=timezone.utc)
                     except (TypeError, ValueError):
@@ -2677,7 +2740,7 @@ async def auto_score_scheduler():
             raise
         except Exception:
             logger.exception("Automatic match progression tick failed")
-        await asyncio.sleep(5)
+        await asyncio.sleep(1)
 
 
 def validate_uploaded_crest(value: Optional[str]) -> Optional[str]:
@@ -2881,7 +2944,7 @@ async def create_event(body: EventInput, staff: dict = Depends(require_permissio
         "halftime_away_score": None,
         "result": None,
         "booking_code": f"NBM-{uuid.uuid4().hex[:8].upper()}",
-        "kickoff_at": body.kickoff_at.isoformat() if body.kickoff_at else None,
+        "kickoff_at": normalize_kickoff_utc(body.kickoff_at),
         "created_at": datetime.now(timezone.utc).isoformat(),
     }
     await db.events.insert_one(doc)
@@ -2901,7 +2964,7 @@ async def update_event(event_id: str, body: EventInput, staff: dict = Depends(re
         "odds_home": round(body.odds_home, 2),
         "odds_draw": round(body.odds_draw, 2) if body.odds_draw is not None and body.sport.strip().lower() not in {"basketball", "tennis"} else None,
         "odds_away": round(body.odds_away, 2),
-        "kickoff_at": body.kickoff_at.isoformat() if body.kickoff_at else None,
+        "kickoff_at": normalize_kickoff_utc(body.kickoff_at),
         "auto_score_enabled": bool(body.auto_score_enabled),
         "target_home_score": int(body.target_home_score or 0),
         "target_away_score": int(body.target_away_score or 0),
