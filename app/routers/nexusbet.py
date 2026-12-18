@@ -585,7 +585,7 @@ async def get_settings() -> dict:
 
 def public_payment_methods(settings: dict, include_inactive: bool = False) -> list:
     methods = []
-    for key in ("mtn", "telecel", "airteltigo"):
+    for key in ("mtn", "telecel", "airteltigo", "gmoney"):
         cfg = dict(settings["payment_methods"][key])
         if include_inactive or cfg.get("active", True):
             methods.append({"id": key, "label": cfg["label"], "active": bool(cfg.get("active", True))})
@@ -1633,77 +1633,91 @@ async def wallet_payment_methods(user: dict = Depends(get_current_user)):
 
 
 
+PAYMULTI_BASE_URL = os.getenv("PAYMULTI_BASE_URL", "https://paymultigateway.com/api/v1").rstrip("/")
+PAYMULTI_NETWORKS = {"mtn": "mtn", "telecel": "telecel", "airteltigo": "airteltigo", "gmoney": "gmoney"}
 
-# ---------------------------------------------------------------------------
-# VeloPay automatic deposits
-# Configure VELOPAY_SECRET_KEY, VELOPAY_WEBHOOK_SECRET and optionally
-# VELOPAY_API_URL, VELOPAY_RETURN_URL, VELOPAY_WEBHOOK_URL in the backend.
-VELOPay_API_URL = os.getenv(
-    "VELOPAY_API_URL",
-    "https://velopay.up.railway.app/api/v1/payments.php",
-).strip()
-VELOPay_NETWORKS = {"mtn": "mtn", "telecel": "telecel", "airteltigo": "at"}
 
-async def _velopay_request(payload: dict) -> dict:
-    secret = os.getenv("VELOPAY_SECRET_KEY", "").strip()
+async def _paymulti_request(method: str, path: str, payload: Optional[dict] = None,
+                            idempotency_key: Optional[str] = None):
+    secret = os.getenv("PAYMULTI_SECRET_KEY", "").strip()
     if not secret:
-        raise HTTPException(status_code=503, detail="VeloPay is not configured yet. Please contact support.")
-    headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json"}
+        raise HTTPException(status_code=503, detail="PayMultiGateway is not configured yet. Please contact support.")
+    headers = {
+        "Authorization": f"Bearer {secret}",
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+    }
+    if idempotency_key:
+        headers["Idempotency-Key"] = idempotency_key[:255]
+
+    def _request():
+        return requests.request(method, f"{PAYMULTI_BASE_URL}{path}", headers=headers, json=payload, timeout=30)
+
     try:
-        response = requests.post(VELOPay_API_URL, headers=headers, json=payload, timeout=30)
+        response = await asyncio.to_thread(_request)
+        try:
+            body = response.json()
+        except ValueError:
+            body = {}
     except requests.RequestException as exc:
-        logging.getLogger(__name__).exception("VeloPay payment initialization failed")
-        raise HTTPException(status_code=502, detail="Could not reach VeloPay. Please try again.") from exc
-    try:
-        body = response.json()
-    except ValueError:
-        body = {}
-    if not response.ok or not isinstance(body, dict) or body.get("ok") is False:
-        message = body.get("error") or body.get("message") or "VeloPay rejected the payment request."
-        logging.getLogger(__name__).error("VeloPay rejected payment: http=%s body=%s", response.status_code, str(body)[:1000])
-        raise HTTPException(status_code=502, detail=str(message)[:300])
-    # Keep response metadata for safe diagnostics in the deposit handler.
-    body["_http_status"] = response.status_code
+        logging.getLogger(__name__).exception("PayMultiGateway request failed (%s %s)", method, path)
+        raise HTTPException(status_code=502, detail="Could not reach PayMultiGateway. Please try again.") from exc
+
+    if response.status_code >= 400 or not isinstance(body, dict):
+        error = body.get("error") if isinstance(body, dict) else {}
+        message = (error.get("message") if isinstance(error, dict) else None) or body.get("message") or "PayMultiGateway rejected the request."
+        request_id = (error.get("request_id") if isinstance(error, dict) else None) or response.headers.get("Request-Id")
+        logging.getLogger(__name__).warning(
+            "PayMultiGateway rejection status=%s path=%s request_id=%s code=%s",
+            response.status_code, path, request_id,
+            error.get("code") if isinstance(error, dict) else None,
+        )
+        raise HTTPException(status_code=502, detail=str(message)[:250])
     return body
 
-async def _complete_velopay_deposit(
-    payment_ref: str,
-    amount_minor: int,
-    currency: str = "GHS",
-    merchant_reference: Optional[str] = None,
-    payment_data: Optional[dict] = None,
-):
-    # Match by the merchant reference first, but tolerate provider payloads that
-    # identify the payment only by VeloPay's payment reference.
-    reference_candidates = []
-    for candidate in (merchant_reference, payment_ref):
-        candidate = str(candidate or "").strip()
-        if candidate and candidate not in reference_candidates:
-            reference_candidates.append(candidate)
-    txn = None
-    if reference_candidates:
-        txn = await db.transactions.find_one({
-            "type": "deposit", "gateway": "velopay",
-            "$or": ([{"reference": value} for value in reference_candidates]
-                    + [{"gateway_payment_id": value} for value in reference_candidates]
-                    + [{"gateway_reference": value} for value in reference_candidates]),
-        })
+
+def _paymulti_data(payload: dict) -> dict:
+    data = payload.get("data")
+    return data if isinstance(data, dict) else payload
+
+
+async def _complete_paymulti_deposit(payment_id: str, amount_minor: int, currency: str = "GHS",
+                                     merchant_reference: Optional[str] = None, payment_data: Optional[dict] = None):
+    query = {
+        "type": "deposit",
+        "gateway": "paymulti",
+        "$or": [
+            {"gateway_payment_id": payment_id},
+            {"gateway_reference": payment_id},
+        ],
+    }
+    if merchant_reference:
+        query["$or"].append({"reference": merchant_reference})
+    txn = await db.transactions.find_one(query)
     if not txn:
-        logging.getLogger(__name__).warning("VeloPay success event has no matching NexusBet deposit: %s", payment_ref)
+        logging.getLogger(__name__).warning("PayMultiGateway success event has no matching NexusBet deposit: %s", payment_id)
         return False
 
     expected_minor = int(round(float(txn.get("amount", 0)) * 100))
     if str(currency).upper() != "GHS" or int(amount_minor) != expected_minor:
+        logging.getLogger(__name__).error(
+            "PayMultiGateway amount/currency mismatch for deposit transaction %s", txn.get("id")
+        )
         await db.transactions.update_one(
             {"id": txn["id"], "credited": {"$ne": True}},
-            {"$set": {"status": "review_required", "provider_status": "amount_or_currency_mismatch",
-                      "provider_amount_minor": int(amount_minor), "provider_currency": str(currency).upper()}},
+            {"$set": {
+                "status": "review_required",
+                "provider_status": "amount_or_currency_mismatch",
+                "provider_amount_minor": int(amount_minor),
+                "provider_currency": str(currency).upper(),
+            }},
         )
         await db.audit_logs.insert_one({
             "type": "deposit", "action": "provider_amount_or_currency_mismatch",
-            "deposit_id": txn["id"], "user_id": txn.get("user_id"), "gateway": "velopay",
-            "gateway_reference": payment_ref, "expected_amount_minor": expected_minor,
-            "received_amount_minor": int(amount_minor), "received_currency": str(currency).upper(),
+            "deposit_id": txn["id"], "user_id": txn.get("user_id"),
+            "gateway": "paymulti", "gateway_reference": payment_id,
+            "expected_amount_minor": expected_minor, "received_amount_minor": int(amount_minor),
+            "received_currency": str(currency).upper(),
             "at": datetime.now(timezone.utc).isoformat(),
         })
         return False
@@ -1711,11 +1725,12 @@ async def _complete_velopay_deposit(
     if txn.get("credited") or txn.get("status") == "credited":
         return True
 
+    # A provider-confirmed success is authoritative, including documented late
+    # confirmations that arrive after a prompt_expired failure.
     claimed = await db.transactions.find_one_and_update(
-        {"id": txn["id"], "credited": {"$ne": True},
-         "status": {"$in": ["initiating", "pending", "processing"]}},
+        {"id": txn["id"], "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing", "failed"]}},
         {"$set": {"status": "processing", "provider_confirmed_at": datetime.now(timezone.utc).isoformat(),
-                  "gateway_payment_id": payment_ref}},
+                  "gateway_payment_id": payment_id}},
         return_document=ReturnDocument.AFTER,
     )
     if not claimed:
@@ -1725,10 +1740,8 @@ async def _complete_velopay_deposit(
     user_id = ObjectId(txn["user_id"])
     target_user = await db.users.find_one({"_id": user_id})
     if not target_user:
-        await db.transactions.update_one(
-            {"id": txn["id"], "status": "processing"},
-            {"$set": {"status": "review_required", "provider_status": "user_not_found"}},
-        )
+        await db.transactions.update_one({"id": txn["id"], "status": "processing"},
+                                         {"$set": {"status": "review_required", "provider_status": "user_not_found"}})
         return False
 
     bonus_cap = float((await get_settings()).get("first_deposit_bonus_cap", FIRST_DEPOSIT_BONUS_CAP))
@@ -1744,53 +1757,44 @@ async def _complete_velopay_deposit(
             "$addToSet": {"credited_deposit_ids": txn["id"]},
         }
         result = await db.users.update_one(
-            {"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]},
-             "first_deposit_bonus_awarded": {"$ne": True}},
+            {"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}, "first_deposit_bonus_awarded": {"$ne": True}},
             bonus_update,
         )
         if not result.modified_count:
             bonus = 0.0
-            result = await db.users.update_one(
-                {"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update
-            )
+            result = await db.users.update_one({"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update)
     else:
-        result = await db.users.update_one(
-            {"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update
-        )
+        result = await db.users.update_one({"_id": user_id, "credited_deposit_ids": {"$ne": txn["id"]}}, base_update)
 
     if not result.modified_count:
-        already_credited = await db.users.find_one(
-            {"_id": user_id, "credited_deposit_ids": txn["id"]}, {"_id": 1}
-        )
+        already_credited = await db.users.find_one({"_id": user_id, "credited_deposit_ids": txn["id"]}, {"_id": 1})
         if not already_credited:
-            await db.transactions.update_one(
-                {"id": txn["id"], "status": "processing"},
-                {"$set": {"status": "review_required", "provider_status": "credit_conflict"}},
-            )
+            await db.transactions.update_one({"id": txn["id"], "status": "processing"},
+                                             {"$set": {"status": "review_required", "provider_status": "credit_conflict"}})
             return False
         bonus = 0.0
 
     now = datetime.now(timezone.utc).isoformat()
     extra = {}
-    if isinstance(payment_data, dict) and "fee" in payment_data:
-        extra["gateway_fee"] = payment_data["fee"]
+    if isinstance(payment_data, dict):
+        for field in ("fee", "net", "fee_details"):
+            if field in payment_data:
+                extra[f"gateway_{field}"] = payment_data[field]
     await db.transactions.update_one(
         {"id": txn["id"], "status": "processing"},
         {"$set": {"status": "credited", "credited": True, "credited_at": now,
-                  "bonus_amount": round(bonus, 2), "provider_status": "success", **extra}},
+                  "bonus_amount": round(bonus, 2), "provider_status": "succeeded", **extra}},
     )
     if bonus:
         await db.transactions.insert_one({
             "id": str(uuid.uuid4()), "reference": f"NB-B-{uuid.uuid4().hex[:10].upper()}",
             "user_id": txn["user_id"], "type": "first_deposit_bonus", "amount": round(bonus, 2),
             "method": "promotion", "status": "credited", "deposit_reference": txn.get("reference"),
-            "created_at": now, "promotion": "First deposit bonus",
+            "created_at": now, "promotion": "100% first deposit bonus up to GHS 100",
         })
     referred_by = target_user.get("referred_by")
-    if referred_by and ObjectId.is_valid(str(referred_by)):
-        referrer = await db.users.find_one(
-            {"_id": ObjectId(str(referred_by)), "role": {"$in": ["admin", "sub_admin"]}}
-        )
+    if referred_by and ObjectId.is_valid(str(referred_by)) and result.modified_count:
+        referrer = await db.users.find_one({"_id": ObjectId(str(referred_by)), "role": {"$in": ["admin", "sub_admin"]}})
         if referrer:
             commission = round(float(txn["amount"]) * REFERRAL_COMMISSION_RATE, 2)
             await db.users.update_one({"_id": referrer["_id"]}, {"$inc": {"commission_total": commission}})
@@ -1804,8 +1808,7 @@ async def _complete_velopay_deposit(
     await db.audit_logs.insert_one({
         "type": "deposit", "action": "automatically_credited", "deposit_id": txn["id"],
         "user_id": txn["user_id"], "amount": txn["amount"], "method": txn["method"],
-        "gateway": "velopay", "gateway_reference": payment_ref,
-        "bonus_amount": round(bonus, 2), "at": now,
+        "gateway": "paymulti", "gateway_reference": payment_id, "bonus_amount": round(bonus, 2), "at": now,
     })
     return True
 
@@ -1817,16 +1820,16 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     settings = await get_settings()
     if body.amount < settings["min_deposit"]:
         raise HTTPException(status_code=400, detail=f"Minimum deposit is GHS {settings['min_deposit']:.2f}")
-    if body.method not in VELOPay_NETWORKS:
-        raise HTTPException(status_code=400, detail="VeloPay does not support this mobile money network.")
     method_cfg = settings["payment_methods"].get(body.method)
     if not method_cfg or not method_cfg.get("active", True):
         raise HTTPException(status_code=400, detail="This mobile money provider is currently unavailable.")
     phone = re.sub(r"[^0-9]", "", body.phone_number)
     if phone.startswith("0") and len(phone) == 10:
         local_phone = phone
+        international_phone = "+233" + phone[1:]
     elif phone.startswith("233") and len(phone) == 12:
         local_phone = "0" + phone[3:]
+        international_phone = "+" + phone
     else:
         raise HTTPException(status_code=400, detail="Enter a valid Ghana mobile number, e.g. 0241234567.")
 
@@ -1837,33 +1840,34 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         "id": internal_id, "reference": merchant_reference, "user_id": str(user["_id"]),
         "type": "deposit", "amount": round(body.amount, 2), "method": body.method,
         "phone_number": local_phone, "status": "initiating", "credited": False,
-        "gateway": "velopay", "created_at": now,
+        "gateway": "paymulti", "created_at": now,
     })
-    customer = {"phone": local_phone}
+
+    amount_minor = int(round(float(body.amount) * 100))
+    # Omit customer.email by default: PayMultiGateway charges GH₵0.20 for each
+    # successful live email receipt. The customer phone is sufficient for MoMo.
+    customer = {"phone": international_phone}
     if user.get("name"):
         customer["name"] = str(user["name"])[:120]
-    if user.get("email"):
-        customer["email"] = str(user["email"])[:160]
     payload = {
-        "amount": round(float(body.amount), 2),
+        "amount": amount_minor,
         "currency": "GHS",
-        # VeloPay's docs use merchant_reference in the create-payment example,
-        # while its live validator requires `reference`. Send both with the
-        # same unique value so either contract is satisfied.
-        "reference": merchant_reference,
-        "merchant_reference": merchant_reference,
         "description": f"NexusBet deposit {merchant_reference}",
+        "reference": merchant_reference,
         "customer": customer,
+        "payment_method": {
+            "type": "mobile_money",
+            "network": PAYMULTI_NETWORKS[body.method],
+            "phone": local_phone,
+        },
+        "metadata": {"nexusbet_transaction_id": internal_id, "nexusbet_reference": merchant_reference},
     }
-    return_url = os.getenv("VELOPAY_RETURN_URL", "").strip()
-    webhook_url = os.getenv("VELOPAY_WEBHOOK_URL", "").strip()
+    return_url = os.getenv("PAYMULTI_RETURN_URL", "").strip()
     if return_url:
         payload["return_url"] = return_url
-    if webhook_url:
-        payload["webhook_url"] = webhook_url
 
     try:
-        result = await _velopay_request(payload)
+        result = await _paymulti_request("POST", "/payments", payload, idempotency_key=merchant_reference)
     except HTTPException:
         await db.transactions.update_one(
             {"id": internal_id, "status": "initiating"},
@@ -1871,232 +1875,182 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         )
         raise
 
-    # VeloPay's documented success response is {"payment": {"payment_ref", "checkout_url"}},
-    # but tolerate equivalent wrappers/field names used by deployed API versions.
-    data_block = result.get("data") if isinstance(result.get("data"), dict) else {}
-    payment = result.get("payment") if isinstance(result.get("payment"), dict) else {}
-    if not payment and isinstance(data_block.get("payment"), dict):
-        payment = data_block.get("payment")
-    if not payment and data_block:
-        payment = data_block
-    if not payment:
-        payment = result
-
-    # VeloPay's live response uses payment.reference (not payment.payment_ref).
-    payment_ref = str(
-        payment.get("reference") or payment.get("payment_ref") or payment.get("payment_reference")
-        or payment.get("transaction_ref") or ""
-    ).strip()
-    checkout_url = str(
-        payment.get("checkout_url") or payment.get("payment_url") or payment.get("authorization_url") or ""
-    ).strip()
-    fallback_link = str(payment.get("fallback_link") or result.get("fallback_link") or "").strip()
-    # VeloPay's documentation explicitly provides fallback_link as a direct payment link
-    # when the normal checkout session cannot be reached.
-    if not checkout_url and fallback_link:
-        checkout_url = fallback_link
-
-    if not payment_ref or not checkout_url:
-        logging.getLogger(__name__).error(
-            "VeloPay returned an incomplete success response: http=%s top_level_keys=%s "
-            "payment_keys=%s data_keys=%s has_payment_ref=%s has_checkout_url=%s has_fallback_link=%s",
-            result.get("_http_status", "unknown"), sorted(result.keys()), sorted(payment.keys()),
-            sorted(data_block.keys()), bool(payment_ref), bool(checkout_url), bool(fallback_link),
-        )
+    data = _paymulti_data(result)
+    payment_id = str(data.get("id") or "").strip()
+    state = str(data.get("status") or "processing").lower()
+    if not payment_id:
         await db.transactions.update_one(
             {"id": internal_id, "status": "initiating"},
-            {"$set": {"status": "review_required", "provider_status": "incomplete_gateway_response"}},
+            {"$set": {"status": "review_required", "provider_status": "missing_payment_id"}},
         )
-        raise HTTPException(status_code=502, detail="VeloPay returned an unexpected payment response. Check Render logs for response field diagnostics.")
+        raise HTTPException(status_code=502, detail="PayMultiGateway did not return a payment ID. Contact support before retrying.")
+
+    if state in ("failed", "canceled", "cancelled"):
+        await db.transactions.update_one(
+            {"id": internal_id, "status": "initiating"},
+            {"$set": {"gateway_payment_id": payment_id, "gateway_reference": payment_id,
+                      "status": "failed", "provider_status": state}},
+        )
+        raise HTTPException(status_code=502, detail="PayMultiGateway could not initiate this payment.")
+
     await db.transactions.update_one(
         {"id": internal_id, "status": "initiating"},
-        {"$set": {"gateway_payment_id": payment_ref, "gateway_reference": payment_ref,
-                  "status": "pending", "provider_status": str(payment.get("status") or "pending").lower(),
-                  "checkout_url": checkout_url, "fallback_link": payment.get("fallback_link"),
-                  "checkout_expires_at": payment.get("expires_at")}},
+        {"$set": {"gateway_payment_id": payment_id, "gateway_reference": payment_id,
+                  "status": "pending", "provider_status": state,
+                  "checkout_url": data.get("checkout_url"), "checkout_expires_at": data.get("checkout_expires_at")}},
     )
+    next_action = data.get("next_action")
+    requires_otp = isinstance(next_action, dict) and next_action.get("type") == "otp"
     return {
-        "id": internal_id, "reference": payment_ref, "merchant_reference": merchant_reference,
-        "status": str(payment.get("status") or "pending").lower(),
-        "checkout_url": checkout_url, "fallback_link": payment.get("fallback_link"),
-        "message": "Continue to VeloPay checkout and approve the payment. Your wallet is credited only after VeloPay confirms payment.",
+        "id": internal_id, "reference": payment_id, "merchant_reference": merchant_reference,
+        "status": state, "next_action": next_action, "requires_otp": requires_otp,
+        "checkout_url": data.get("checkout_url"),
+        "message": "Approve the PayMultiGateway mobile money prompt on your phone. Your wallet is credited after provider confirmation.",
     }
 
 
 @router.post("/wallet/deposit/otp")
 async def submit_wallet_deposit_otp(body: dict, user: dict = Depends(get_current_user)):
-    raise HTTPException(status_code=410, detail="VeloPay checkout handles payment authorization. Continue using the checkout link.")
+    reference = str(body.get("reference") or "").strip()
+    otp = str(body.get("otp") or "").strip()
+    if not reference or not otp or len(otp) > 12:
+        raise HTTPException(status_code=400, detail="Enter the verification code sent to your phone.")
+    txn = await db.transactions.find_one({
+        "type": "deposit", "gateway": "paymulti", "gateway_payment_id": reference,
+        "user_id": str(user["_id"]), "status": "pending",
+    })
+    if not txn:
+        raise HTTPException(status_code=404, detail="Pending PayMultiGateway deposit not found.")
+    result = await _paymulti_request("POST", f"/payments/{quote(reference, safe='')}/otp", {"otp": otp})
+    data = _paymulti_data(result)
+    next_action = data.get("next_action")
+    return {
+        "status": str(data.get("status") or "processing").lower(),
+        "requires_otp": isinstance(next_action, dict) and next_action.get("type") == "otp",
+        "message": "Verification code submitted. Approve the payment prompt if requested, then check payment status.",
+    }
 
 
 @router.get("/wallet/deposit/verify/{reference}")
 async def verify_wallet_deposit(reference: str, user: dict = Depends(get_current_user)):
     txn = await db.transactions.find_one({
-        "type": "deposit", "gateway": "velopay", "gateway_payment_id": reference,
+        "type": "deposit", "gateway": "paymulti", "gateway_payment_id": reference,
         "user_id": str(user["_id"]),
     })
     if not txn:
         raise HTTPException(status_code=404, detail="Deposit reference not found.")
-    if txn.get("credited") or txn.get("status") == "credited":
-        return {"status": "credited", "message": "VeloPay confirmed payment and your wallet has been credited."}
-    if txn.get("status") in ("failed", "canceled", "cancelled"):
-        return {"status": "failed", "message": "The VeloPay payment was not completed."}
-    if txn.get("status") == "review_required":
-        return {"status": "pending", "message": "Payment needs support review. Your wallet has not been credited."}
-    return {"status": "pending", "message": "Waiting for VeloPay's signed payment confirmation. Your wallet has not yet been credited."}
+    if txn.get("credited"):
+        return {"status": "credited", "message": "Payment confirmed and wallet credited."}
+
+    result = await _paymulti_request("GET", f"/payments/{quote(reference, safe='')}")
+    data = _paymulti_data(result)
+    state = str(data.get("status") or "processing").lower()
+    if state == "succeeded":
+        try:
+            paid_amount = int(data.get("amount"))
+        except (TypeError, ValueError):
+            paid_amount = -1
+        if await _complete_paymulti_deposit(
+            reference, paid_amount, str(data.get("currency") or "GHS"),
+            merchant_reference=str(data.get("reference") or txn.get("reference") or ""),
+            payment_data=data,
+        ):
+            return {"status": "credited", "message": "Payment confirmed and wallet credited."}
+        raise HTTPException(status_code=409, detail="Payment verification amount or currency did not match this deposit. Contact support.")
+
+    if state in ("failed", "canceled", "cancelled", "reversed"):
+        await db.transactions.update_one(
+            {"id": txn["id"], "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing"]}},
+            {"$set": {"status": "failed", "provider_status": state}},
+        )
+        return {"status": "failed", "message": "The Mobile Money payment was not completed."}
+    return {"status": "pending", "message": "Payment is still pending. Approve the PayMultiGateway prompt on your phone; it is not paid yet."}
 
 
-@router.post("/payments/velopay/webhook")
-async def velopay_webhook(request: Request):
-    secret = os.getenv("VELOPAY_WEBHOOK_SECRET", "").strip()
+@router.post("/payments/paymulti/webhook")
+async def paymulti_webhook(request: Request):
+    secret = os.getenv("PAYMULTI_WEBHOOK_SECRET", "").strip()
     if not secret:
-        raise HTTPException(status_code=503, detail="VeloPay webhook is not configured.")
+        raise HTTPException(status_code=503, detail="PayMultiGateway webhook is not configured.")
+
     raw = await request.body()
-    signature = request.headers.get("X-VeloPay-Signature", "").strip()
-    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-    if not signature or not hmac.compare_digest(signature.lower(), expected.lower()):
-        raise HTTPException(status_code=401, detail="Missing or invalid VeloPay webhook signature.")
+    signature_header = request.headers.get("PayMulti-Signature", "").strip()
+    parts = {}
+    for part in signature_header.split(","):
+        if "=" in part:
+            key, value = part.strip().split("=", 1)
+            parts[key.strip()] = value.strip()
+    timestamp = parts.get("t")
+    signature = parts.get("v1", "")
+    if not timestamp or not signature:
+        raise HTTPException(status_code=401, detail="Missing or invalid PayMultiGateway signature.")
+    try:
+        timestamp_int = int(timestamp)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=401, detail="Invalid PayMultiGateway signature timestamp.")
+    if abs(int(datetime.now(timezone.utc).timestamp()) - timestamp_int) > 300:
+        raise HTTPException(status_code=401, detail="PayMultiGateway webhook timestamp is outside the allowed window.")
+
+    signed_payload = timestamp.encode("ascii") + b"." + raw
+    expected = hmac.new(secret.encode("utf-8"), signed_payload, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature.lower(), expected.lower()):
+        raise HTTPException(status_code=401, detail="Invalid PayMultiGateway webhook signature.")
+
     try:
         event = json.loads(raw.decode("utf-8"))
         if not isinstance(event, dict):
             raise ValueError("Expected object")
     except (ValueError, UnicodeDecodeError):
-        raise HTTPException(status_code=400, detail="Invalid VeloPay webhook payload.")
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.")
 
-    # VeloPay sends both the JSON event field and X-VeloPay-Event.
-    # Prefer the signed body, but accept the documented header as a fallback.
-    event_type = str(
-        event.get("event") or event.get("type")
-        or request.headers.get("X-VeloPay-Event", "")
-    ).strip().lower()
-    raw_data = event.get("data") if isinstance(event.get("data"), dict) else event
-    nested_payment = raw_data.get("payment") if isinstance(raw_data.get("payment"), dict) else {}
-    # Support both documented {event, data:{...}} notifications and variants
-    # that wrap payment fields one level deeper under data.payment.
-    data = {**raw_data, **nested_payment}
-    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
-    payment_ref = str(
-        data.get("payment_ref") or data.get("payment_reference")
-        or data.get("gateway_payment_id") or data.get("id") or ""
-    ).strip()
-    # VeloPay's documented webhook shape is data.merchant_reference (our
-    # NexusBet order ID) and data.reference (VeloPay's payment ID).
-    merchant_reference = str(
-        data.get("merchant_reference") or data.get("order_reference")
-        or metadata.get("nexusbet_reference") or ""
-    ).strip()
-    if not payment_ref:
-        payment_ref = str(
-            data.get("reference") or data.get("payment_ref")
-            or data.get("payment_reference") or data.get("gateway_payment_id") or ""
-        ).strip()
-    if not merchant_reference and not payment_ref:
-        logging.getLogger(__name__).error(
-            "VeloPay webhook missing both order and provider references: event=%s data_keys=%s",
-            event_type, sorted(data.keys()),
-        )
-    state = str(data.get("status") or event.get("status") or "").strip().lower()
-    logging.getLogger(__name__).info(
-        "VeloPay webhook received: event=%s status=%s merchant_reference=%s provider_reference=%s currency=%s amount=%s",
-        event_type, state, merchant_reference[:100], payment_ref[:100],
-        str(data.get("currency") or ""), str(data.get("amount", "")),
-    )
-    success_states = ("success", "successful", "succeeded", "completed", "paid")
-    failed_states = ("failed", "failure", "canceled", "cancelled", "rejected", "expired")
+    event_id = request.headers.get("PayMulti-Event-Id") or str(event.get("id") or "").strip()
+    event_type = (request.headers.get("PayMulti-Event-Type") or event.get("type") or "").strip().lower()
+    event_data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    payment = event_data.get("object") if isinstance(event_data.get("object"), dict) else event_data
+    if not event_id:
+        raise HTTPException(status_code=400, detail="PayMultiGateway event ID is missing.")
 
-    event_id = str(event.get("id") or hashlib.sha256(raw).hexdigest())
-    existing = await db.velopay_webhook_events.find_one({"event_id": event_id})
-    if existing and existing.get("processing_status") == "processed":
-        # Older versions marked events processed even when wallet settlement failed.
-        # Only short-circuit a duplicate when the matching deposit is truly credited.
-        existing_txn = await db.transactions.find_one({
-            "type": "deposit", "gateway": "velopay",
-            "$or": ([{"reference": value} for value in (merchant_reference, payment_ref) if value]
-                    + [{"gateway_payment_id": value} for value in (merchant_reference, payment_ref) if value]
-                    + [{"gateway_reference": value} for value in (merchant_reference, payment_ref) if value]),
-        })
-        if existing_txn and (existing_txn.get("credited") or existing_txn.get("status") == "credited"):
-            return {"received": True, "duplicate": True, "credited": True}
-        await db.velopay_webhook_events.update_one(
-            {"event_id": event_id},
-            {"$set": {"processing_status": "retrying_unsettled_event", "retry_started_at": datetime.now(timezone.utc).isoformat()}},
-        )
-    if not existing:
+    existing_event = await db.paymulti_webhook_events.find_one({"event_id": event_id})
+    if existing_event and existing_event.get("processing_status") == "processed":
+        return {"received": True, "duplicate": True}
+    if not existing_event:
         try:
-            await db.velopay_webhook_events.insert_one({
+            await db.paymulti_webhook_events.insert_one({
                 "event_id": event_id, "event_type": event_type,
-                "processing_status": "processing", "received_at": datetime.now(timezone.utc).isoformat(),
+                "processing_status": "processing",
+                "received_at": datetime.now(timezone.utc).isoformat(),
             })
         except Exception as exc:
+            # A concurrent delivery may have inserted the event first. Re-read it;
+            # only skip if that delivery has completed processing.
             if exc.__class__.__name__ not in ("DuplicateKeyError", "BulkWriteError"):
                 raise
-            existing = await db.velopay_webhook_events.find_one({"event_id": event_id})
-            if existing and existing.get("processing_status") == "processed":
-                existing_txn = await db.transactions.find_one({
-                    "type": "deposit", "gateway": "velopay",
-                    "$or": ([{"reference": value} for value in (merchant_reference, payment_ref) if value]
-                            + [{"gateway_payment_id": value} for value in (merchant_reference, payment_ref) if value]
-                            + [{"gateway_reference": value} for value in (merchant_reference, payment_ref) if value]),
-                })
-                if existing_txn and (existing_txn.get("credited") or existing_txn.get("status") == "credited"):
-                    return {"received": True, "duplicate": True, "credited": True}
+            existing_event = await db.paymulti_webhook_events.find_one({"event_id": event_id})
+            if existing_event and existing_event.get("processing_status") == "processed":
+                return {"received": True, "duplicate": True}
 
-    if event_type in ("payment.success", "payment.succeeded", "transaction.success") or state in success_states:
-        amount_minor = -1
+    payment_id = str(payment.get("id") or "").strip()
+    merchant_reference = str(payment.get("reference") or "").strip()
+    state = str(payment.get("status") or "").lower()
+
+    if event_type == "payment.succeeded" or state == "succeeded":
         try:
-            if data.get("amount_minor") is not None:
-                amount_minor = int(data.get("amount_minor"))
-            elif data.get("amount_pesewas") is not None:
-                amount_minor = int(data.get("amount_pesewas"))
-            else:
-                amount_value = data.get("amount", data.get("paid_amount", data.get("requested_amount")))
-                amount_minor = int(round(float(amount_value) * 100))
-        except (TypeError, ValueError, OverflowError):
+            amount_minor = int(payment.get("amount"))
+        except (TypeError, ValueError):
             amount_minor = -1
-
-        try:
-            credited = await _complete_velopay_deposit(
-                payment_ref, amount_minor, str(data.get("currency") or "GHS"),
-                merchant_reference=merchant_reference, payment_data=data,
-            )
-        except Exception:
-            await db.velopay_webhook_events.update_one(
-                {"event_id": event_id},
-                {"$set": {"processing_status": "retryable_error", "last_error_at": datetime.now(timezone.utc).isoformat()}},
-            )
-            logging.getLogger(__name__).exception(
-                "VeloPay webhook settlement raised an error: event=%s merchant_reference=%s payment_ref=%s",
-                event_type, merchant_reference[:100], payment_ref[:100],
-            )
-            raise HTTPException(status_code=503, detail="Payment confirmation could not be settled yet; please retry the webhook.")
-
-        if not credited:
-            await db.velopay_webhook_events.update_one(
-                {"event_id": event_id},
-                {"$set": {"processing_status": "retryable_unsettled", "last_attempt_at": datetime.now(timezone.utc).isoformat()}},
-            )
-            logging.getLogger(__name__).error(
-                "VeloPay success webhook was not credited; event=%s merchant_reference=%s payment_ref=%s amount_minor=%s currency=%s",
-                event_type, merchant_reference[:100], payment_ref[:100], amount_minor, str(data.get("currency") or "GHS"),
-            )
-            # Do not acknowledge an uncredited success as processed. VeloPay can retry,
-            # and the idempotent wallet-credit guard prevents duplicate credits.
-            raise HTTPException(status_code=503, detail="Payment confirmed by provider but wallet settlement is pending; retry required.")
-
-    elif event_type in ("payment.failed", "payment.canceled", "payment.cancelled", "transaction.failed") or state in failed_states:
-        failure_refs = [v for v in (merchant_reference, payment_ref) if v]
-        await db.transactions.update_one(
-            {"type": "deposit", "gateway": "velopay",
-             "$or": ([{"reference": v} for v in failure_refs]
-                     + [{"gateway_payment_id": v} for v in failure_refs]
-                     + [{"gateway_reference": v} for v in failure_refs]),
-             "credited": {"$ne": True}, "status": {"$in": ["initiating", "pending", "processing"]}},
-            {"$set": {"status": "failed", "provider_status": state or event_type,
-                      "provider_reference": payment_ref}},
+        await _complete_paymulti_deposit(
+            payment_id, amount_minor, str(payment.get("currency") or "GHS"),
+            merchant_reference=merchant_reference, payment_data=payment,
         )
     elif event_type == "payment.reversed" or state == "reversed":
-        reversed_txn = await db.transactions.find_one({
-            "type": "deposit", "gateway": "velopay", "reference": merchant_reference,
-        })
+        match = {"type": "deposit", "gateway": "paymulti"}
+        if payment_id:
+            match["$or"] = [{"gateway_payment_id": payment_id}, {"gateway_reference": payment_id}]
+            if merchant_reference:
+                match["$or"].append({"reference": merchant_reference})
+        elif merchant_reference:
+            match["reference"] = merchant_reference
+        reversed_txn = await db.transactions.find_one(match)
         if reversed_txn and reversed_txn.get("credited"):
             await db.transactions.update_one(
                 {"id": reversed_txn["id"]},
@@ -2105,7 +2059,7 @@ async def velopay_webhook(request: Request):
             await db.audit_logs.insert_one({
                 "type": "deposit", "action": "provider_reversal_after_credit",
                 "deposit_id": reversed_txn["id"], "user_id": reversed_txn.get("user_id"),
-                "gateway": "velopay", "gateway_reference": payment_ref,
+                "gateway": "paymulti", "gateway_reference": payment_id,
                 "amount": reversed_txn.get("amount"), "at": datetime.now(timezone.utc).isoformat(),
             })
         elif reversed_txn:
@@ -2113,12 +2067,23 @@ async def velopay_webhook(request: Request):
                 {"id": reversed_txn["id"], "credited": {"$ne": True}},
                 {"$set": {"status": "failed", "provider_status": "reversed"}},
             )
-
-    await db.velopay_webhook_events.update_one(
+    elif event_type in ("payment.failed", "payment.canceled") or state in ("failed", "canceled", "cancelled"):
+        match = {"type": "deposit", "gateway": "paymulti", "credited": {"$ne": True}}
+        if payment_id:
+            match["$or"] = [{"gateway_payment_id": payment_id}, {"gateway_reference": payment_id}]
+            if merchant_reference:
+                match["$or"].append({"reference": merchant_reference})
+        elif merchant_reference:
+            match["reference"] = merchant_reference
+        await db.transactions.update_one(
+            match,
+            {"$set": {"status": "failed", "provider_status": state or event_type}},
+        )
+    await db.paymulti_webhook_events.update_one(
         {"event_id": event_id},
         {"$set": {"processing_status": "processed", "processed_at": datetime.now(timezone.utc).isoformat()}},
     )
-    return {"received": True, "credited": event_type in ("payment.success", "payment.succeeded", "transaction.success") or state in success_states}
+    return {"received": True}
 
 
 @router.post("/wallet/deposit/manual")
@@ -2445,7 +2410,7 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
     if txn.get("type") not in ("deposit", "withdrawal"):
         raise HTTPException(status_code=400, detail="This transaction type cannot be reviewed here")
     if txn.get("type") == "deposit":
-        raise HTTPException(status_code=409, detail="Deposits are verified and credited automatically by VeloPay. Manual deposit review is disabled.")
+        raise HTTPException(status_code=409, detail="Deposits are verified and credited automatically by PayMultiGateway. Manual deposit review is disabled.")
     # Withdrawal approvals/rejections must start from PENDING only. PROCESSING
     # means a provider request may already be in flight; never issue another payout.
     if txn.get("status") != "pending":
