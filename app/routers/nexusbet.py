@@ -205,43 +205,8 @@ def _team_key(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", value).strip()
 
 async def sync_league_catalog():
-    """Sync current club crests from TheSportsDB into MongoDB.
-
-    The official league sites are the authority for the 2026/27 membership and
-    display names above. TheSportsDB is used only as the football-data source
-    for provider team IDs and current crest URLs.
-    """
-    for slug, league in LEAGUE_CATALOG.items():
-        try:
-            url = "https://www.thesportsdb.com/api/v1/json/3/search_all_teams.php"
-            provider_teams = []
-            for provider_league in league.get("provider_leagues", []):
-                try:
-                    response = await asyncio.to_thread(requests.get, url, params={"l": provider_league}, timeout=12)
-                    response.raise_for_status()
-                    payload = response.json() or {}
-                    if payload.get("teams"):
-                        provider_teams = payload.get("teams") or []
-                        break
-                except Exception:
-                    continue
-            by_key = {_team_key(t.get("strTeam")): t for t in provider_teams if t.get("strTeam")}
-            for name in league["teams"]:
-                candidates = [name] + TEAM_ALIASES.get(_team_key(name), [])
-                found = next((by_key.get(_team_key(c)) for c in candidates if by_key.get(_team_key(c))), None)
-                if not found:
-                    logger.warning("No TheSportsDB crest match for %s / %s", league["name"], name)
-                    continue
-                doc = {
-                    "league_slug": slug, "league": league["name"], "country": league["country"], "season": league["season"],
-                    "name": name, "provider": "TheSportsDB", "provider_team_id": found.get("idTeam"),
-                    "api_football_id": found.get("idAPIfootball"), "logo_url": found.get("strBadge"),
-                    "updated_at": datetime.now(timezone.utc).isoformat()
-                }
-                await db.teams.update_one({"league_slug": slug, "name": name, "season": league["season"]}, {"$set": doc}, upsert=True)
-            await db.leagues.update_one({"slug": slug}, {"$set": {"slug": slug, "name": league["name"], "country": league["country"], "season": league["season"], "team_count": len(league["teams"]), "updated_at": datetime.now(timezone.utc).isoformat()}}, upsert=True)
-        except Exception as exc:
-            logger.warning("League crest sync failed for %s: %s", league["name"], exc)
+    """External provider sync disabled; internal sports data is managed locally."""
+    return None
 
 async def team_asset(name: str, league: Optional[str] = None) -> dict:
     query = {"name": name}
@@ -271,118 +236,12 @@ async def unique_code(collection, field: str, n: int = 8) -> str:
 
 @router.get("/odds")
 def get_live_sports_odds():
-    """Fetch real bookmaker odds for configured football, basketball and tennis feeds."""
-    api_key = os.getenv("ODDS_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=503, detail="Sports odds provider is not configured (ODDS_API_KEY missing).")
-    sport_keys = [x.strip() for x in os.getenv(
-        "ODDS_SPORT_KEYS",
-        "soccer_epl,soccer_uefa_champs_league,basketball_nba,tennis_atp_french_open"
-    ).split(",") if x.strip()]
-    payload_events = []
-    successful_feeds = 0
-    failures = []
-    for sport_key in sport_keys[:8]:
-        try:
-            response = requests.get(
-                f"https://api.the-odds-api.com/v4/sports/{sport_key}/odds",
-                params={"apiKey": api_key, "regions": os.getenv("ODDS_REGIONS", "uk,us,au"),
-                        "markets": "h2h", "oddsFormat": "decimal", "dateFormat": "iso"},
-                timeout=15,
-            )
-            if response.status_code == 404:
-                continue
-            response.raise_for_status()
-            payload = response.json()
-            if isinstance(payload, list):
-                successful_feeds += 1
-                payload_events.extend(payload)
-        except requests.RequestException as exc:
-            logging.warning("Odds provider request failed for %s: %s", sport_key, exc)
-            failures.append(sport_key)
-        except ValueError:
-            failures.append(sport_key)
-    if successful_feeds == 0:
-        detail = "Unable to fetch odds from the configured sports feeds."
-        if failures:
-            detail = "The configured odds provider feeds are unavailable. Check ODDS_API_KEY and ODDS_SPORT_KEYS."
-        raise HTTPException(status_code=502, detail=detail)
-
-    matches = []
-    seen_ids = set()
-    for event in payload_events:
-        event_id = event.get("id")
-        if not event_id or event_id in seen_ids:
-            continue
-        seen_ids.add(event_id)
-        bookmakers = []
-        for bookmaker in event.get("bookmakers", []) or []:
-            markets = []
-            for market in bookmaker.get("markets", []) or []:
-                if market.get("key") != "h2h":
-                    continue
-                outcomes = [{"name": str(o.get("name", "")), "price": o.get("price")}
-                            for o in (market.get("outcomes", []) or [])
-                            if o.get("name") and isinstance(o.get("price"), (int, float))]
-                if outcomes:
-                    markets.append({"key": "h2h", "outcomes": outcomes, "last_update": market.get("last_update")})
-            if markets:
-                bookmakers.append({"key": bookmaker.get("key"), "title": bookmaker.get("title"),
-                                   "last_update": bookmaker.get("last_update"), "markets": markets})
-        matches.append({"id": event_id, "sport_key": event.get("sport_key"),
-                        "sport_title": event.get("sport_title"), "commence_time": event.get("commence_time"),
-                        "home_team": event.get("home_team"), "away_team": event.get("away_team"),
-                        "bookmakers": bookmakers})
-    return {"matches": matches, "count": len(matches), "source": "The Odds API"}
+    raise HTTPException(410, "External provider retired; use /api/v1/matches with X-API-Key")
 
 
 @router.get("/live-scores")
 def get_live_sports_scores():
-    """Fetch current score data from The Odds API for configured sport keys."""
-    api_key = os.getenv("ODDS_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=503, detail="Live sports provider is not configured (ODDS_API_KEY missing).")
-    sport_keys = [x.strip() for x in os.getenv(
-        "ODDS_LIVE_SPORT_KEYS",
-        "soccer_epl,soccer_uefa_champs_league,basketball_nba,tennis_atp_french_open"
-    ).split(",") if x.strip()]
-    live_matches = []
-    failures = []
-    for sport_key in sport_keys[:8]:
-        try:
-            response = requests.get(
-                f"https://api.the-odds-api.com/v4/sports/{sport_key}/scores",
-                params={"apiKey": api_key, "daysFrom": 1, "dateFormat": "iso"},
-                timeout=12,
-            )
-            if response.status_code == 404:
-                continue
-            response.raise_for_status()
-            payload = response.json()
-            for event in payload if isinstance(payload, list) else []:
-                scores = event.get("scores") or []
-                # Provider scores are only treated as live when not marked completed.
-                if event.get("completed") is True or not scores:
-                    continue
-                score_map = {str(item.get("name", "")): item.get("score") for item in scores}
-                live_matches.append({
-                    "id": event.get("id"), "sport_key": event.get("sport_key", sport_key),
-                    "sport_title": event.get("sport_title", sport_key),
-                    "home_team": event.get("home_team"), "away_team": event.get("away_team"),
-                    "commence_time": event.get("commence_time"), "scores": scores,
-                    "home_score": score_map.get(str(event.get("home_team", ""))),
-                    "away_score": score_map.get(str(event.get("away_team", ""))),
-                    "completed": bool(event.get("completed", False)),
-                    "last_update": event.get("last_update"),
-                })
-        except requests.RequestException as exc:
-            logging.warning("Live scores provider request failed for %s: %s", sport_key, exc)
-            failures.append(sport_key)
-        except ValueError:
-            failures.append(sport_key)
-    if failures and not live_matches and len(failures) == min(len(sport_keys), 8):
-        raise HTTPException(status_code=502, detail="Unable to fetch live scores from the configured sports provider.")
-    return {"matches": live_matches, "count": len(live_matches), "source": "The Odds API"}
+    raise HTTPException(410, "External provider retired; use /api/v1/matches with X-API-Key")
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
