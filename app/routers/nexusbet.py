@@ -526,27 +526,28 @@ async def get_settings() -> dict:
     # One-time migration: move the previous production defaults to GHS 30.
     # The marker prevents a future administrator choice of GHS 200 (or any
     # other value) from being overwritten on subsequent settings reads.
-    # One-time migration: move the previous first-deposit bonus cap from GHS 100 to GHS 50.
-    # The marker preserves any later administrator-selected cap.
-    if not doc.get("first_deposit_bonus_migrated_to_50", False):
-        stored_bonus_cap = doc.get("first_deposit_bonus_cap", 100.0)
+    # One-time migration: restore the first-deposit bonus cap to GHS 100.
+    # Preserve any explicitly configured cap other than the old GHS 50 default.
+    if not doc.get("first_deposit_bonus_migrated_to_100", False):
         try:
-            if float(stored_bonus_cap) == 100.0:
+            stored_bonus_cap = float(doc.get("first_deposit_bonus_cap", 100.0))
+            if stored_bonus_cap == 50.0:
+                doc["first_deposit_bonus_cap"] = 100.0
                 await db.settings.update_one(
-                    {"_id": "global", "first_deposit_bonus_migrated_to_50": {"$ne": True}},
-                    {"$set": {"first_deposit_bonus_cap": 50.0, "first_deposit_bonus_migrated_to_50": True}},
+                    {"_id": "global", "first_deposit_bonus_migrated_to_100": {"$ne": True}},
+                    {"$set": {"first_deposit_bonus_cap": 100.0, "first_deposit_bonus_migrated_to_100": True}},
                 )
-                doc["first_deposit_bonus_cap"] = 50.0
             else:
                 await db.settings.update_one(
-                    {"_id": "global", "first_deposit_bonus_migrated_to_50": {"$ne": True}},
-                    {"$set": {"first_deposit_bonus_migrated_to_50": True}},
+                    {"_id": "global", "first_deposit_bonus_migrated_to_100": {"$ne": True}},
+                    {"$set": {"first_deposit_bonus_migrated_to_100": True}},
                 )
         except (TypeError, ValueError):
             await db.settings.update_one(
-                {"_id": "global", "first_deposit_bonus_migrated_to_50": {"$ne": True}},
-                {"$set": {"first_deposit_bonus_migrated_to_50": True}},
+                {"_id": "global", "first_deposit_bonus_migrated_to_100": {"$ne": True}},
+                {"$set": {"first_deposit_bonus_cap": 100.0, "first_deposit_bonus_migrated_to_100": True}},
             )
+            doc["first_deposit_bonus_cap"] = 100.0
 
     if not doc.get("min_deposit_migrated_to_30", False):
         stored_minimum = doc.get("min_deposit", 200.0)
@@ -1525,9 +1526,6 @@ async def place_ticket(booking_code:str, body:dict, user:dict=Depends(get_curren
         raise HTTPException(status_code=400, detail="Enter a valid stake amount")
     if not math.isfinite(stake) or stake <= 0:
         raise HTTPException(status_code=400, detail="Enter a valid stake amount")
-    if stake < 200:
-        raise HTTPException(status_code=400, detail="Minimum stake is GHS 200.00. Please enter a stake of GHS 200.00 or more to place bet.")
-
     # Do not allow a shared booking to be placed after any of its matches
     # have closed/finished. This protects all users using the same code.
     for leg in template.get("selections", []):
@@ -2277,7 +2275,13 @@ async def admin_transactions(status: Optional[str] = None, transaction_type: Opt
                              staff: dict = Depends(require_permission("transactions.view"))):
     query = {"deposit_log_deleted": {"$ne": True}}
     if status:
-        query["status"] = status
+        if status == "pending" and transaction_type == "deposit":
+            # Include gateway states that require an administrator's emergency
+            # override, while excluding anything already credited.
+            query["status"] = {"$in": ["pending", "initiating", "review_required", "failed"]}
+            query["credited"] = {"$ne": True}
+        else:
+            query["status"] = status
     if transaction_type:
         query["type"] = transaction_type
     docs = await db.transactions.find(query).sort("created_at", -1).to_list(500)
@@ -2297,11 +2301,14 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
         raise HTTPException(status_code=404, detail="Transaction not found")
     if txn.get("type") not in ("deposit", "withdrawal"):
         raise HTTPException(status_code=400, detail="This transaction type cannot be reviewed here")
+    # Admin review is an emergency override alongside gateway verification.
+    # Never re-credit a deposit that the gateway or another admin already credited.
     if txn.get("type") == "deposit":
-        raise HTTPException(status_code=409, detail="Deposits are verified and credited automatically by Velora. Manual deposit review is disabled.")
-    # Withdrawal approvals/rejections must start from PENDING only. PROCESSING
-    # means a provider request may already be in flight; never issue another payout.
-    if txn.get("status") != "pending":
+        if txn.get("credited") or txn.get("status") in ("approved", "credited"):
+            raise HTTPException(status_code=409, detail="Deposit has already been credited")
+        if txn.get("status") not in ("pending", "initiating", "review_required", "failed"):
+            raise HTTPException(status_code=409, detail="This deposit is not available for manual review")
+    elif txn.get("status") != "pending":
         raise HTTPException(status_code=409, detail="Transaction is already processing or has been reviewed")
 
     user_id = txn.get("user_id")
@@ -2320,7 +2327,7 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
     if txn.get("type") == "deposit":
         if action == "reject":
             result = await db.transactions.update_one(
-                {"id": transaction_id, "status": "pending", "credited": False},
+                {"id": transaction_id, "type": "deposit", "status": {"$in": ["pending", "initiating", "review_required", "failed"]}, "credited": {"$ne": True}},
                 {"$set": {"status": "rejected", "reviewed_at": reviewed_at, "reviewed_by": str(staff["_id"]), "review_reason": reason},
                  "$push": {"audit_history": audit_entry}},
             )
@@ -2334,30 +2341,36 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
         session = await client.start_session()
         try:
             async with session.start_transaction():
-                fresh_txn = await db.transactions.find_one({"id": transaction_id, "status": "pending", "credited": False}, session=session)
+                fresh_txn = await db.transactions.find_one({"id": transaction_id, "type": "deposit", "status": {"$in": ["pending", "initiating", "review_required", "failed"]}, "credited": {"$ne": True}}, session=session)
                 if not fresh_txn:
                     raise HTTPException(status_code=409, detail="Deposit was already reviewed or credited")
                 target = await db.users.find_one({"_id": ObjectId(user_id)}, session=session)
                 if not target:
                     raise HTTPException(status_code=404, detail="Deposit user not found")
 
+                if transaction_id in (target.get("credited_deposit_ids") or []):
+                    raise HTTPException(status_code=409, detail="This deposit has already been credited to the wallet")
                 bonus_amount = 0.0
                 settings = await get_settings()
                 bonus_cap = round(float(settings.get("first_deposit_bonus_cap", FIRST_DEPOSIT_BONUS_CAP)), 2)
-                bonus_filter = {"_id": target["_id"], "first_deposit_bonus_awarded": {"$ne": True}}
+                bonus_filter = {"_id": target["_id"], "first_deposit_bonus_awarded": {"$ne": True},
+                                "credited_deposit_ids": {"$ne": transaction_id}}
                 bonus_amount = min(float(amount), bonus_cap)
                 bonus_result = await db.users.update_one(
                     bonus_filter,
-                    {"$inc": {"balance": float(amount) + bonus_amount, "total_deposited": float(amount)}, "$set": {"first_deposit_bonus_awarded": True}},
+                    {"$inc": {"balance": float(amount) + bonus_amount, "total_deposited": float(amount)},
+                     "$set": {"first_deposit_bonus_awarded": True}, "$addToSet": {"credited_deposit_ids": transaction_id}},
                     session=session,
                 )
                 first_bonus = bonus_result.modified_count == 1
                 if not first_bonus:
                     bonus_amount = 0.0
-                    await db.users.update_one({"_id": target["_id"]}, {"$inc": {"balance": float(amount), "total_deposited": float(amount)}}, session=session)
+                    await db.users.update_one({"_id": target["_id"], "credited_deposit_ids": {"$ne": transaction_id}},
+                     {"$inc": {"balance": float(amount), "total_deposited": float(amount)},
+                      "$addToSet": {"credited_deposit_ids": transaction_id}}, session=session)
 
                 result = await db.transactions.update_one(
-                    {"id": transaction_id, "status": "pending", "credited": False},
+                    {"id": transaction_id, "type": "deposit", "status": {"$in": ["pending", "initiating", "review_required", "failed"]}, "credited": {"$ne": True}},
                     {"$set": {"status": "approved", "credited": True, "reviewed_at": reviewed_at, "reviewed_by": str(staff["_id"]), "review_reason": reason, "first_deposit_bonus": first_bonus, "bonus_amount": round(bonus_amount,2)}, "$push": {"audit_history": audit_entry}},
                     session=session,
                 )
@@ -2380,12 +2393,27 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
             await session.end_session()
         return {"ok": True, "status": "approved", "credited_amount": round(float(amount) + bonus_amount, 2), "bonus_amount": round(bonus_amount, 2)}
 
-    # Withdrawal approval must follow the three persistent administrative
-    # review milestones. The legacy one-click approval route is intentionally
-    # blocked so it cannot bypass stage 1 -> stage 2 -> stage 3.
     if action == "approve":
-        raise HTTPException(status_code=409, detail="Approve withdrawal stages sequentially using the stage approval endpoint.")
-
+        # Emergency one-click approval bypasses the staged review sequence.
+        # It marks every internal stage approved but does not claim funds were
+        # sent; staff must still use Mark paid after the actual transfer.
+        all_stages = {
+            str(n): {"status": "approved", "approved_at": reviewed_at, "approved_by": str(staff["_id"])}
+            for n in (1, 2, 3)
+        }
+        result = await db.transactions.update_one(
+            {"id": transaction_id, "type": "withdrawal", "status": "pending"},
+            {"$set": {"status": "approved", "payout_status": "manual_settlement_required",
+                      "withdrawal_stages": all_stages, "reviewed_at": reviewed_at,
+                      "reviewed_by": str(staff["_id"]), "review_reason": reason},
+             "$push": {"audit_history": {**audit_entry, "action": "emergency_approved"}}},
+        )
+        if result.modified_count != 1:
+            raise HTTPException(status_code=409, detail="Withdrawal was already reviewed")
+        await db.audit_logs.insert_one({"type": "withdrawal", "action": "emergency_approved",
+            "transaction_id": transaction_id, "user_id": user_id, "amount": float(amount),
+            "reviewed_by": str(staff["_id"]), "at": reviewed_at})
+        return {"ok": True, "status": "approved", "payout_status": "manual_settlement_required"}
 
     result = await db.transactions.update_one(
         {"id": transaction_id, "type": "withdrawal", "status": "pending"},
@@ -2824,11 +2852,23 @@ def event_public(doc: dict) -> dict:
 async def hydrate_event_team_assets(doc: dict) -> dict:
     if not doc.get("sport") or str(doc.get("sport")).lower() == "virtual football":
         return doc
-    home = await team_asset(doc.get("home", ""), doc.get("league"))
-    away = await team_asset(doc.get("away", ""), doc.get("league"))
-    # Uploaded event-specific crests always take precedence over catalogue logos.
-    updates = {"home_logo_url": doc.get("home_logo_url") or home.get("logo_url"), "away_logo_url": doc.get("away_logo_url") or away.get("logo_url"), "home_team_id": home.get("team_id"), "away_team_id": away.get("team_id")}
-    if any(v is not None for v in updates.values()):
+    # Event records are hydrated and persisted once. Avoid two team-catalogue
+    # reads plus a write for every fixture on every home-page refresh.
+    home_missing = not doc.get("home_logo_url") or not doc.get("home_team_id")
+    away_missing = not doc.get("away_logo_url") or not doc.get("away_team_id")
+    if not home_missing and not away_missing:
+        return doc
+    home, away = await asyncio.gather(
+        team_asset(doc.get("home", ""), doc.get("league")) if home_missing else asyncio.sleep(0, result={}),
+        team_asset(doc.get("away", ""), doc.get("league")) if away_missing else asyncio.sleep(0, result={}),
+    )
+    updates = {}
+    if home_missing:
+        updates.update({"home_logo_url": doc.get("home_logo_url") or home.get("logo_url"), "home_team_id": home.get("team_id")})
+    if away_missing:
+        updates.update({"away_logo_url": doc.get("away_logo_url") or away.get("logo_url"), "away_team_id": away.get("team_id")})
+    updates = {key: value for key, value in updates.items() if value is not None and doc.get(key) != value}
+    if updates:
         await db.events.update_one({"_id": doc["_id"]}, {"$set": updates})
         doc.update(updates)
     return doc
@@ -2897,7 +2937,8 @@ async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
             {"league": {"$regex": q, "$options": "i"}},
         ]
     limit = max(1, min(limit, 120))
-    docs = await db.events.find(query).sort("created_at", -1).skip(max(0, skip)).limit(limit).to_list(limit)
+    docs = await db.events.find(query).sort("kickoff_at", 1).skip(max(0, skip)).limit(limit).to_list(limit)
+    # Hydrate independent event assets concurrently; never serialize per-event lookups.
     docs = await asyncio.gather(*(hydrate_event_team_assets(d) for d in docs))
     return [event_public(d) for d in docs]
 
