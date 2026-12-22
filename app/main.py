@@ -4,12 +4,9 @@ load_dotenv()  # Load environment variables first!
 import asyncio
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
-from app.routers import nexusbet, aviator, internal_sports
-import os
+from app.routers import nexusbet, aviator
 
 app = FastAPI(title="NexusBet Monolith API")
-app.include_router(internal_sports.router)
-_sports_task = None
 
 import logging
 
@@ -19,7 +16,7 @@ logger = logging.getLogger(__name__)
 # CORS setup for your Vercel frontend
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[x.strip() for x in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if x.strip()],
+    allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -47,12 +44,6 @@ app.include_router(aviator.router, prefix="", tags=["Aviator"])
 
 @app.on_event("startup")
 async def on_startup():
-    global _sports_task
-    await internal_sports.indexes()
-    if os.getenv("SPORTS_DEMO_SEED", "true").lower() == "true":
-        from app.sports_seed import seed
-        await seed()
-    _sports_task = asyncio.create_task(internal_sports.scheduler(), name="internal-sports")
     await nexusbet.db.users.create_index("email", unique=True)
     await nexusbet.db.users.create_index("referral_code", unique=True, sparse=True)
     await nexusbet.db.events.create_index("id", unique=True)
@@ -74,14 +65,7 @@ async def on_startup():
 
 @app.on_event("shutdown")
 async def shutdown_db_client():
-   global _auto_score_task, _sports_task
-   if _sports_task:
-       _sports_task.cancel()
-       try:
-           await _sports_task
-       except asyncio.CancelledError:
-           pass
-       _sports_task = None
+   global _auto_score_task
    if _auto_score_task and not _auto_score_task.done():
        _auto_score_task.cancel()
        try:
@@ -93,3 +77,10 @@ async def shutdown_db_client():
 # Include your modular router correctly at the app level
 app.include_router(nexusbet.router, prefix="/api/v1/nexusbet", tags=["NexusBet"])
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_credentials=True,
+    allow_origins=["*"],
+    allow_methods=["*"],
+    allow_headers=["*"],
+) 
