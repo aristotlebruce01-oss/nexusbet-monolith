@@ -670,7 +670,7 @@ class VirtualControlInput(BaseModel):
 
 class DepositInput(BaseModel):
     amount: float = Field(gt=0, le=1000000)
-    # Legacy clients may still send a method; Velora detects the network itself.
+    # Checkout lets the customer select their payment method.
     method: Optional[Literal["mtn", "telecel", "airteltigo", "gmoney"]] = None
     phone_number: str = Field(min_length=7, max_length=25)
     customer_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
@@ -1687,49 +1687,34 @@ async def wallet_payment_methods(user: dict = Depends(get_current_user)):
 
 
 
-VELORA_API_BASE = os.getenv("VELORA_API_BASE", "https://elsemat.marketpaygh.online/api").rstrip("/")
-VELORA_ALLOWED_DOMAIN = os.getenv("VELORA_ALLOWED_DOMAIN", "").strip()
+OPUSTACK_API_BASE = "https://opustack-pay-production.up.railway.app"
 
-
-async def _velora_request(method: str, path: str, payload: Optional[dict] = None):
-    secret = os.getenv("POTPAY_SECRET_KEY", "").strip()
-    if not secret:
-        raise HTTPException(status_code=503, detail="Velora is not configured: POTPAY_SECRET_KEY is missing on the backend.")
-    headers = {"Authorization": f"Bearer {secret}", "Content-Type": "application/json", "Accept": "application/json"}
-    url = f"{VELORA_API_BASE}{path}"
-    started = datetime.now(timezone.utc).isoformat()
+async def _opustack_request(method: str, path: str, payload: Optional[dict] = None):
+    secret = os.getenv("OPUSTACK_SECRET_KEY", "").strip()
+    if not secret.startswith(("sk_test_", "sk_live_")):
+        raise HTTPException(status_code=503, detail="OpusTack secret key is not configured.")
     try:
-        response = await asyncio.to_thread(requests.request, method, url, headers=headers, json=payload, timeout=(10, 60))
-    except requests.exceptions.ReadTimeout as exc:
-        logging.getLogger(__name__).warning("Velora read timeout method=%s path=%s at=%s", method, path, started)
-        raise HTTPException(status_code=504, detail="Velora did not respond in time. The payment outcome is unknown; check the original reference before trying again.") from exc
+        response = await asyncio.to_thread(requests.request, method, OPUSTACK_API_BASE + path,
+            headers={"Authorization": f"Bearer {secret}", "Accept": "application/json"},
+            json=payload, timeout=(10, 30))
     except requests.RequestException as exc:
-        logging.getLogger(__name__).exception("Velora connection failure method=%s path=%s at=%s", method, path, started)
-        raise HTTPException(status_code=502, detail="Could not connect to Velora. No payment result was confirmed.") from exc
+        raise HTTPException(status_code=502, detail="Payment provider unavailable; check the original reference before retrying.") from exc
     try:
         body = response.json()
     except ValueError:
-        body = {}
-    logging.getLogger(__name__).info("Velora API method=%s path=%s http_status=%s utc=%s", method, path, response.status_code, started)
-    if not isinstance(body, dict):
-        body = {}
-    if not response.ok:
-        err = body.get("error") if isinstance(body.get("error"), dict) else {}
-        message = err.get("message") or body.get("message") or body.get("detail") or f"Velora returned HTTP {response.status_code}."
-        raise HTTPException(status_code=response.status_code, detail=str(message)[:500])
-    return body
+        raise HTTPException(status_code=502, detail="Invalid payment provider response.")
+    if not isinstance(body, dict) or not response.ok or body.get("status") is not True:
+        raise HTTPException(status_code=502, detail="OpusTack request failed; check payment status before retrying.")
+    if not isinstance(body.get("data"), dict):
+        raise HTTPException(status_code=502, detail="Invalid payment provider response.")
+    return body["data"]
 
 
-def _velora_payload_data(body: dict) -> dict:
-    data = body.get("data")
-    return data if isinstance(data, dict) else body
-
-
-async def _complete_velora_deposit(payment_id: str, amount_major: float, currency: str = "GHS",
+async def _complete_opustack_deposit(payment_id: str, amount_major: float, currency: str = "GHS",
                                      merchant_reference: Optional[str] = None, payment_data: Optional[dict] = None):
     query = {
         "type": "deposit",
-        "gateway": "velora",
+        "gateway": "opustack",
         "$or": [
             {"gateway_payment_id": payment_id},
             {"gateway_reference": payment_id},
@@ -1739,13 +1724,13 @@ async def _complete_velora_deposit(payment_id: str, amount_major: float, currenc
         query["$or"].append({"reference": merchant_reference})
     txn = await db.transactions.find_one(query)
     if not txn:
-        logging.getLogger(__name__).warning("Velora success event has no matching NexusBet deposit: %s", payment_id)
+        logging.getLogger(__name__).warning("OpusTack success event has no matching NexusBet deposit: %s", payment_id)
         return False
 
     expected_minor = int(round(float(txn.get("amount", 0)) * 100))
     if str(currency).upper() != "GHS" or int(round(float(amount_major) * 100)) != expected_minor:
         logging.getLogger(__name__).error(
-            "Velora amount/currency mismatch for deposit transaction %s", txn.get("id")
+            "OpusTack amount/currency mismatch for deposit transaction %s", txn.get("id")
         )
         await db.transactions.update_one(
             {"id": txn["id"], "credited": {"$ne": True}},
@@ -1759,7 +1744,7 @@ async def _complete_velora_deposit(payment_id: str, amount_major: float, currenc
         await db.audit_logs.insert_one({
             "type": "deposit", "action": "provider_amount_or_currency_mismatch",
             "deposit_id": txn["id"], "user_id": txn.get("user_id"),
-            "gateway": "velora", "gateway_reference": payment_id,
+            "gateway": "opustack", "gateway_reference": payment_id,
             "expected_amount_minor": expected_minor, "received_amount_minor": int(round(float(amount_major) * 100)),
             "received_currency": str(currency).upper(),
             "at": datetime.now(timezone.utc).isoformat(),
@@ -1852,7 +1837,7 @@ async def _complete_velora_deposit(payment_id: str, amount_major: float, currenc
     await db.audit_logs.insert_one({
         "type": "deposit", "action": "automatically_credited", "deposit_id": txn["id"],
         "user_id": txn["user_id"], "amount": txn["amount"], "method": txn["method"],
-        "gateway": "velora", "gateway_reference": payment_id, "bonus_amount": round(bonus, 2), "at": now,
+        "gateway": "opustack", "gateway_reference": payment_id, "bonus_amount": round(bonus, 2), "at": now,
     })
     return True
 
@@ -1869,8 +1854,11 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     settings = await get_settings()
     if amount < settings["min_deposit"]:
         raise HTTPException(status_code=400, detail=f"Minimum deposit is GHS {settings['min_deposit']:.2f}")
-    if not VELORA_ALLOWED_DOMAIN:
-        raise HTTPException(status_code=503, detail="Velora approved domain is not configured on the backend.")
+    frontend = os.getenv("FRONTEND_URL", "").rstrip("/")
+    if not frontend.startswith("https://"):
+        raise HTTPException(status_code=503, detail="Configure HTTPS FRONTEND_URL for payment returns.")
+    if not user.get("email"):
+        raise HTTPException(status_code=400, detail="A registered email is required for checkout.")
     phone = re.sub(r"[^0-9]", "", body.phone_number)
     if phone.startswith("0") and len(phone) == 10:
         phone_number = phone
@@ -1888,87 +1876,90 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         "id": internal_id, "reference": merchant_reference, "user_id": str(user["_id"]),
         "type": "deposit", "amount": amount, "currency": "GHS", "method": "mobile_money",
         "phone_number": phone_number, "customer_name": customer_name,
-        "status": "initiating", "credited": False, "gateway": "velora", "created_at": now,
+        "status": "initiating", "credited": False, "gateway": "opustack", "created_at": now,
     })
-    payload = {
-        "reference": merchant_reference, "amount": f"{amount:.2f}", "currency": "GHS",
-        "domain": VELORA_ALLOWED_DOMAIN, "phone_number": phone_number,
-        "customer_name": customer_name,
-    }
+    payload = {"email": user["email"], "amount": int(round(amount * 100)), "currency": "GHS",
+               "reference": merchant_reference, "callback_url": frontend + "/?payment=opustack&reference=" + quote(merchant_reference, safe=""),
+               "metadata": {"deposit_id": internal_id}}
     try:
-        result = await _velora_request("POST", "/payments/initialize/", payload)
-    except HTTPException as exc:
-        # Preserve the reference for timeout/5xx reconciliation; only definitive client errors are marked.
-        if exc.status_code in (400, 401, 403, 409, 429):
-            await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "failed", "provider_status": f"http_{exc.status_code}"}})
-        else:
-            await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "pending", "provider_status": "initialization_outcome_unknown"}})
+        data = await _opustack_request("POST", "/v1/transactions/initialize", payload)
+        from urllib.parse import urlparse
+        checkout_url = str(data.get("authorization_url") or "")
+        parsed = urlparse(checkout_url)
+        if parsed.scheme != "https" or not parsed.netloc or data.get("reference") != merchant_reference:
+            raise HTTPException(status_code=502, detail="Unexpected checkout response; check the original reference before retrying.")
+    except HTTPException:
+        await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "pending", "provider_status": "initialization_outcome_unknown"}})
         raise
-    data = _velora_payload_data(result)
-    checkout_url = str(data.get("checkout_url") or "").strip()
-    returned_reference = str(data.get("reference") or merchant_reference).strip()
+    await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "pending", "gateway_reference": merchant_reference}})
+    return {"id": internal_id, "reference": merchant_reference, "status": "pending", "checkout_required": True,
+            "checkout_url": checkout_url, "message": "Complete payment on OpusTack checkout, then check payment."}
+
+
+async def _verify_opustack(reference: str):
+    data = await _opustack_request("GET", "/v1/transactions/verify/" + quote(reference, safe=""))
+    secret = os.getenv("OPUSTACK_SECRET_KEY", "").strip()
+    expected_mode = "live" if secret.startswith("sk_live_") else "test"
+    if data.get("reference") != reference or data.get("mode") != expected_mode or data.get("currency") != "GHS":
+        raise HTTPException(status_code=409, detail="Payment reference, mode or currency mismatch.")
+    return data
+
+
+async def _apply_opustack_verification(txn, data):
     state = str(data.get("status") or "").lower()
-    if returned_reference != merchant_reference or not checkout_url.startswith("https://") or state != "otp_required":
-        await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "review_required", "provider_status": state or "unexpected_initialization_response"}})
-        raise HTTPException(status_code=502, detail="Velora returned an unexpected initialization response. Keep your reference and contact support before retrying.")
-    await db.transactions.update_one({"id": internal_id}, {"$set": {
-        "status": "pending", "provider_status": "otp_required", "checkout_url": checkout_url,
-        "gateway_payment_id": merchant_reference, "gateway_reference": merchant_reference,
-    }})
-    return {"id": internal_id, "reference": merchant_reference, "status": "otp_required", "checkout_required": True,
-            "checkout_url": checkout_url, "message": "A verification code has been sent by SMS. Continue to Velora checkout to confirm your payment."}
+    if state == "success":
+        amount = data.get("amount")
+        if type(amount) is not int or amount != int(round(float(txn["amount"]) * 100)):
+            raise HTTPException(status_code=409, detail="Verified payment amount mismatch; contact support.")
+        customer = data.get("customer") or {}
+        owner = await db.users.find_one({"_id": ObjectId(txn["user_id"])}, {"email": 1})
+        if not owner or str(customer.get("email", "")).lower() != str(owner.get("email", "")).lower():
+            raise HTTPException(status_code=409, detail="Verified customer mismatch; contact support.")
+        # Test transactions must never create real wallet credit.
+        if data.get("mode") != "live":
+            return {"status": "test_success", "message": "Test payment confirmed; no wallet credit was made."}
+        if await _complete_opustack_deposit(txn["reference"], amount / 100, "GHS", merchant_reference=txn["reference"], payment_data=data):
+            return {"status": "credited", "message": "Payment confirmed and wallet credited."}
+        raise HTTPException(status_code=409, detail="Payment requires review; contact support.")
+    if state in ("failed", "reversed"):
+        await db.transactions.update_one({"id": txn["id"], "credited": {"$ne": True}}, {"$set": {"status": "failed", "provider_status": state}})
+        return {"status": "failed", "message": "Payment failed or was reversed; contact support if money was deducted."}
+    return {"status": "pending", "message": "Payment is still pending. Your wallet has not been credited."}
 
 
 @router.get("/wallet/deposit/verify/{reference}")
 async def verify_wallet_deposit(reference: str, user: dict = Depends(get_current_user)):
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "velora", "reference": reference, "user_id": str(user["_id"])})
+    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "reference": reference, "user_id": str(user["_id"])})
     if not txn:
         raise HTTPException(status_code=404, detail="Deposit reference not found.")
     if txn.get("credited"):
         return {"status": "credited", "message": "Payment confirmed and wallet credited."}
-    result = await _velora_request("GET", f"/payments/verify/{quote(reference, safe='')}/")
-    data = _velora_payload_data(result)
-    state = str(data.get("status") or "pending").lower()
-    if state == "success":
-        try: paid_amount = float(data.get("amount"))
-        except (TypeError, ValueError): paid_amount = -1
-        if str(data.get("reference") or "") != reference or str(data.get("currency") or "").upper() != "GHS":
-            raise HTTPException(status_code=409, detail="Velora verification did not match the saved reference or GHS currency.")
-        if await _complete_velora_deposit(reference, paid_amount, "GHS", merchant_reference=reference, payment_data=data):
-            return {"status": "credited", "message": "Payment confirmed and wallet credited."}
-        raise HTTPException(status_code=409, detail="Verified payment did not match the saved amount. Contact support.")
-    if state == "failed":
-        await db.transactions.update_one({"id": txn["id"], "credited": {"$ne": True}}, {"$set": {"status": "failed", "provider_status": "failed"}})
-        return {"status": "failed", "message": "The payment was not completed. No wallet credit was made."}
-    return {"status": "pending", "message": "Payment is still pending. Complete the Velora checkout; your wallet has not been credited."}
+    return await _apply_opustack_verification(txn, await _verify_opustack(reference))
 
 
-@router.post("/payments/velora/webhook")
-async def velora_webhook(request: Request):
-    secret = os.getenv("POTPAY_SECRET_KEY", "").strip()
+@router.post("/payments/opustack/webhook")
+async def opustack_webhook(request: Request):
+    secret = os.getenv("OPUSTACK_SECRET_KEY", "").strip()
     if not secret:
-        raise HTTPException(status_code=503, detail="Velora webhook verification is not configured.")
+        raise HTTPException(status_code=503, detail="Webhook not configured.")
     raw = await request.body()
-    signature = request.headers.get("X-AlphaPay-Signature", "").strip().lower()
-    expected = hmac.new(secret.encode("utf-8"), raw, hashlib.sha256).hexdigest()
-    if not signature or not hmac.compare_digest(signature, expected):
-        raise HTTPException(status_code=401, detail="Invalid Velora callback signature.")
-    try: event = json.loads(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError): raise HTTPException(status_code=400, detail="Invalid callback payload.")
-    data = event.get("data") if isinstance(event, dict) and isinstance(event.get("data"), dict) else {}
-    reference = str(data.get("reference") or "").strip()
-    if event.get("event") != "payment.succeeded" or not reference:
-        return {"received": True, "ignored": True}
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "velora", "reference": reference})
-    if not txn: return {"received": True, "unmatched": True}
-    # Callback is only a signal: authenticated verify endpoint remains authoritative.
-    verified = await _velora_request("GET", f"/payments/verify/{quote(reference, safe='')}/")
-    verified_data = _velora_payload_data(verified)
-    if str(verified_data.get("status") or "").lower() == "success":
-        try: amount = float(verified_data.get("amount"))
-        except (TypeError, ValueError): amount = -1
-        if str(verified_data.get("reference") or "") == reference and str(verified_data.get("currency") or "").upper() == "GHS":
-            await _complete_velora_deposit(reference, amount, "GHS", merchant_reference=reference, payment_data=verified_data)
+    expected = hmac.new(secret.encode(), raw, hashlib.sha512).hexdigest()
+    signature = request.headers.get("x-opustack-signature", "").strip().lower()
+    if not hmac.compare_digest(signature, expected):
+        raise HTTPException(status_code=401, detail="Invalid webhook signature.")
+    try:
+        event = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.")
+    if not isinstance(event, dict):
+        raise HTTPException(status_code=400, detail="Invalid webhook payload.")
+    if event.get("event") != "charge.success":
+        return {"received": True}
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    reference = str(data.get("reference") or "")
+    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "reference": reference})
+    if txn:
+        await _apply_opustack_verification(txn, await _verify_opustack(reference))
     return {"received": True}
 
 
