@@ -670,7 +670,7 @@ class VirtualControlInput(BaseModel):
 
 class DepositInput(BaseModel):
     amount: float = Field(gt=0, le=1000000)
-    # Checkout lets the customer select their payment method.
+    # Optional network for direct mobile money charge; omitted for hosted checkout.
     method: Optional[Literal["mtn", "telecel", "airteltigo", "gmoney"]] = None
     phone_number: str = Field(min_length=7, max_length=25)
     customer_name: Optional[str] = Field(default=None, min_length=2, max_length=120)
@@ -1878,6 +1878,23 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         "phone_number": phone_number, "customer_name": customer_name,
         "status": "initiating", "credited": False, "gateway": "opustack", "created_at": now,
     })
+    if body.method in ("mtn", "telecel", "airteltigo"):
+        network = {"mtn": "MTN", "telecel": "TELECEL", "airteltigo": "AT"}[body.method]
+        await db.transactions.update_one({"id": internal_id}, {"$set": {"method": body.method}})
+        charge = {"email": user["email"], "amount": int(round(amount * 100)), "currency": "GHS",
+                  "reference": merchant_reference, "phone": phone_number, "network": network,
+                  "metadata": {"deposit_id": internal_id}}
+        try:
+            result = await _opustack_request("POST", "/v1/charge", charge)
+            if result.get("reference") != merchant_reference:
+                raise HTTPException(status_code=502, detail="Unexpected charge reference; check payment status before retrying.")
+        except HTTPException:
+            await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "pending", "provider_status": "charge_outcome_unknown"}})
+            raise
+        action = result.get("next_action")
+        await db.transactions.update_one({"id": internal_id}, {"$set": {"status": "pending", "gateway_reference": merchant_reference, "next_action": action}})
+        return {"id": internal_id, "reference": merchant_reference, "status": "pending", "next_action": action,
+                "message": "Enter the SMS verification code to continue." if action == "submit_otp" else "Approve the mobile money prompt on your phone, then check payment."}
     payload = {"email": user["email"], "amount": int(round(amount * 100)), "currency": "GHS",
                "reference": merchant_reference, "callback_url": frontend + "/?payment=opustack&reference=" + quote(merchant_reference, safe=""),
                "metadata": {"deposit_id": internal_id}}
@@ -1925,6 +1942,23 @@ async def _apply_opustack_verification(txn, data):
         await db.transactions.update_one({"id": txn["id"], "credited": {"$ne": True}}, {"$set": {"status": "failed", "provider_status": state}})
         return {"status": "failed", "message": "Payment failed or was reversed; contact support if money was deducted."}
     return {"status": "pending", "message": "Payment is still pending. Your wallet has not been credited."}
+
+
+class OpustackOtpInput(BaseModel):
+    reference: str = Field(min_length=1, max_length=120)
+    otp: str = Field(min_length=4, max_length=12, pattern=r"^[0-9]+$")
+
+
+@router.post("/wallet/deposit/submit-otp")
+async def submit_opustack_otp(body: OpustackOtpInput, user: dict = Depends(get_current_user)):
+    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "reference": body.reference, "user_id": str(user["_id"])})
+    if not txn or txn.get("method") not in ("mtn", "telecel", "airteltigo"):
+        raise HTTPException(status_code=404, detail="Mobile money deposit not found.")
+    if txn.get("credited"):
+        return {"status": "credited", "message": "Payment already credited."}
+    result = await _opustack_request("POST", "/v1/charge/submit_otp", {"reference": body.reference, "otp": body.otp})
+    # Never credit from an OTP response; verify independently.
+    return await _apply_opustack_verification(txn, await _verify_opustack(body.reference))
 
 
 @router.get("/wallet/deposit/verify/{reference}")
