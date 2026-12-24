@@ -2948,14 +2948,16 @@ async def recent_winners(limit: int = 12):
 @router.get("/events")
 async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
                       status: Optional[str] = "open", limit: int = 40, skip: int = 0):
-    # Normal sports fixtures and Virtual Football are separate feeds. Excluding
-    # Virtual Football here prevents duplicate cards and inflated Home counts;
-    # the dedicated /virtual-football/matches endpoint remains authoritative.
-    query = {"sport": {"$ne": "Virtual Football"}}
-    if status in ("open", "scheduled", "live", "paused", "finished", "cancelled"):
+    # Public fixture feed must include every Admin-created fixture in db.events.
+    # Exclude only Virtual Football records case-insensitively because those are
+    # served by their dedicated endpoint. Do not whitelist statuses for status=all:
+    # legacy/imported records may have additional status values and should not
+    # silently disappear from the public feed.
+    query = {"$expr": {"$ne": [{"$toLower": {"$ifNull": ["$sport", ""]}}, "virtual football"]}}
+    if status in ("open", "scheduled", "live", "halftime", "paused", "finished", "cancelled"):
         query["status"] = status
     elif status == "all":
-        query["status"] = {"$in": ["open", "scheduled", "live", "halftime", "paused", "finished", "cancelled"]}
+        pass
     if sport and sport != "all":
         query["sport"] = sport
     if q:
@@ -2964,8 +2966,8 @@ async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
             {"away": {"$regex": q, "$options": "i"}},
             {"league": {"$regex": q, "$options": "i"}},
         ]
-    limit = max(1, min(limit, 250))
-    docs = await db.events.find(query).sort("kickoff_at", 1).skip(max(0, skip)).limit(limit).to_list(limit)
+    limit = max(1, min(limit, 500))
+    docs = await db.events.find(query).sort([("kickoff_at", 1), ("created_at", -1)]).skip(max(0, skip)).limit(limit).to_list(limit)
     # Hydrate independent event assets concurrently; never serialize per-event lookups.
     docs = await asyncio.gather(*(hydrate_event_team_assets(d) for d in docs))
     return [event_public(d) for d in docs]
