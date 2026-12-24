@@ -2948,7 +2948,10 @@ async def recent_winners(limit: int = 12):
 @router.get("/events")
 async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
                       status: Optional[str] = "open", limit: int = 40, skip: int = 0):
-    query = {}
+    # Normal sports fixtures and Virtual Football are separate feeds. Excluding
+    # Virtual Football here prevents duplicate cards and inflated Home counts;
+    # the dedicated /virtual-football/matches endpoint remains authoritative.
+    query = {"sport": {"$ne": "Virtual Football"}}
     if status in ("open", "scheduled", "live", "paused", "finished", "cancelled"):
         query["status"] = status
     elif status == "all":
