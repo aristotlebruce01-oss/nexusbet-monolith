@@ -2964,7 +2964,7 @@ async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
             {"away": {"$regex": q, "$options": "i"}},
             {"league": {"$regex": q, "$options": "i"}},
         ]
-    limit = max(1, min(limit, 120))
+    limit = max(1, min(limit, 1000))
     docs = await db.events.find(query).sort("kickoff_at", 1).skip(max(0, skip)).limit(limit).to_list(limit)
     # Hydrate independent event assets concurrently; never serialize per-event lookups.
     docs = await asyncio.gather(*(hydrate_event_team_assets(d) for d in docs))
