@@ -2964,7 +2964,7 @@ async def list_events(sport: Optional[str] = None, q: Optional[str] = None,
             {"away": {"$regex": q, "$options": "i"}},
             {"league": {"$regex": q, "$options": "i"}},
         ]
-    limit = max(1, min(limit, 1000))
+    limit = max(1, min(limit, 250))
     docs = await db.events.find(query).sort("kickoff_at", 1).skip(max(0, skip)).limit(limit).to_list(limit)
     # Hydrate independent event assets concurrently; never serialize per-event lookups.
     docs = await asyncio.gather(*(hydrate_event_team_assets(d) for d in docs))
@@ -2980,6 +2980,19 @@ async def events_meta():
     rows = await db.events.aggregate(pipeline).to_list(50)
     sports = [{"sport": r["_id"], "count": r["count"]} for r in rows if r["_id"]]
     return {"sports": sports, "total": sum(s["count"] for s in sports)}
+
+
+@router.get("/admin/events")
+async def list_admin_events(limit: int = 100, skip: int = 0,
+                            staff: dict = Depends(require_permission("events.manage"))):
+    """Admin-only event feed: newest-created first so recently added fixtures
+    remain immediately visible and controllable regardless of kickoff date."""
+    safe_limit = max(1, min(int(limit), 200))
+    safe_skip = max(0, int(skip))
+    query = {"sport": {"$ne": "Virtual Football"}}
+    docs = await db.events.find(query).sort("created_at", -1).skip(safe_skip).limit(safe_limit).to_list(safe_limit)
+    docs = await asyncio.gather(*(hydrate_event_team_assets(d) for d in docs))
+    return [event_public(d) for d in docs]
 
 
 @router.post("/admin/events")
