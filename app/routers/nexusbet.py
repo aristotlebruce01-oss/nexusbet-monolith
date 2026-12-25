@@ -1752,6 +1752,13 @@ async def _complete_opustack_deposit(payment_id: str, amount_major: float, curre
         return False
 
     if txn.get("credited") or txn.get("status") == "credited":
+        # A fresh provider success is authoritative and can clear a stale
+        # review flag left by an earlier inconsistent status response.
+        await db.transactions.update_one(
+            {"id": txn["id"], "credited": True},
+            {"$set": {"status": "credited", "provider_status": "succeeded",
+                      "reversal_review_required": False}},
+        )
         return True
 
     # A provider-confirmed success is authoritative, including documented late
@@ -1854,6 +1861,10 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
     settings = await get_settings()
     if amount < settings["min_deposit"]:
         raise HTTPException(status_code=400, detail=f"Minimum deposit is GHS {settings['min_deposit']:.2f}")
+    opustack_secret = os.getenv("OPUSTACK_SECRET_KEY", "").strip()
+    if not opustack_secret.startswith(("sk_test_", "sk_live_")):
+        raise HTTPException(status_code=503, detail="OpusTack secret key is not configured.")
+    gateway_mode = "live" if opustack_secret.startswith("sk_live_") else "test"
     frontend = os.getenv("FRONTEND_URL", "").rstrip("/")
     if not frontend.startswith("https://"):
         raise HTTPException(status_code=503, detail="Configure HTTPS FRONTEND_URL for payment returns.")
@@ -1876,7 +1887,8 @@ async def deposit(body: DepositInput, user: dict = Depends(get_current_user)):
         "id": internal_id, "reference": merchant_reference, "user_id": str(user["_id"]),
         "type": "deposit", "amount": amount, "currency": "GHS", "method": "mobile_money",
         "phone_number": phone_number, "customer_name": customer_name,
-        "status": "initiating", "credited": False, "gateway": "opustack", "created_at": now,
+        "status": "initiating", "credited": False, "gateway": "opustack",
+        "gateway_mode": gateway_mode, "created_at": now,
     })
     if body.method in ("mtn", "telecel", "airteltigo"):
         network = {"mtn": "MTN", "telecel": "TELECEL", "airteltigo": "AT"}[body.method]
@@ -1938,9 +1950,60 @@ async def _apply_opustack_verification(txn, data):
         if await _complete_opustack_deposit(txn["reference"], amount / 100, "GHS", merchant_reference=txn["reference"], payment_data=data):
             return {"status": "credited", "message": "Payment confirmed and wallet credited."}
         raise HTTPException(status_code=409, detail="Payment requires review; contact support.")
-    if state in ("failed", "reversed"):
-        await db.transactions.update_one({"id": txn["id"], "credited": {"$ne": True}}, {"$set": {"status": "failed", "provider_status": state}})
-        return {"status": "failed", "message": "Payment failed or was reversed; contact support if money was deducted."}
+    if state == "reversed":
+        # A reversal can arrive after the original success was credited. Never
+        # silently report that payment as successful, and never blindly debit
+        # a wallet that may already have spent the funds. Flag it for admin review.
+        now = datetime.now(timezone.utc).isoformat()
+        first_reversal_notice = txn.get("provider_status") != "reversed"
+        await db.transactions.update_one(
+            {"id": txn["id"]},
+            {"$set": {
+                "status": "review_required" if txn.get("credited") else "reversed",
+                "provider_status": "reversed",
+                "reversal_review_required": bool(txn.get("credited")),
+                "reversed_at": txn.get("reversed_at") or now,
+            }},
+        )
+        if first_reversal_notice:
+            await db.audit_logs.insert_one({
+                "type": "deposit",
+                "action": "provider_reversal_received",
+                "deposit_id": txn["id"],
+                "user_id": txn.get("user_id"),
+                "gateway": "opustack",
+                "gateway_reference": txn.get("reference", ""),
+                "was_credited": bool(txn.get("credited")),
+                "at": now,
+            })
+        return {
+            "status": "reversed",
+            "message": "The provider reports this payment was reversed. Contact support; any credited funds are under review.",
+        }
+
+    if state == "failed":
+        if txn.get("credited"):
+            now = datetime.now(timezone.utc).isoformat()
+            first_failure_notice = txn.get("provider_status") != "failed_after_credit"
+            await db.transactions.update_one(
+                {"id": txn["id"], "credited": True},
+                {"$set": {"status": "review_required", "provider_status": "failed_after_credit", "reversal_review_required": True}},
+            )
+            if first_failure_notice:
+                await db.audit_logs.insert_one({
+                    "type": "deposit", "action": "provider_failed_after_credit",
+                    "deposit_id": txn["id"], "user_id": txn.get("user_id"),
+                    "gateway": "opustack", "at": now,
+                })
+            return {"status": "review_required", "message": "The provider returned an inconsistent failed status after wallet credit. Support has to review this payment."}
+        await db.transactions.update_one(
+            {"id": txn["id"], "credited": {"$ne": True}},
+            {"$set": {"status": "failed", "provider_status": "failed"}},
+        )
+        return {"status": "failed", "message": "Payment failed. Your wallet has not been credited."}
+
+    if txn.get("credited") or txn.get("status") in ("credited", "approved"):
+        return {"status": "credited", "message": "Payment was already confirmed and credited."}
     return {"status": "pending", "message": "Payment is still pending. Your wallet has not been credited."}
 
 
@@ -1966,8 +2029,8 @@ async def verify_wallet_deposit(reference: str, user: dict = Depends(get_current
     txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "reference": reference, "user_id": str(user["_id"])})
     if not txn:
         raise HTTPException(status_code=404, detail="Deposit reference not found.")
-    if txn.get("credited"):
-        return {"status": "credited", "message": "Payment confirmed and wallet credited."}
+    # Re-check even previously credited deposits so a later provider reversal
+    # is not hidden by a local credited flag.
     return await _apply_opustack_verification(txn, await _verify_opustack(reference))
 
 
@@ -1987,13 +2050,29 @@ async def opustack_webhook(request: Request):
         raise HTTPException(status_code=400, detail="Invalid webhook payload.")
     if not isinstance(event, dict):
         raise HTTPException(status_code=400, detail="Invalid webhook payload.")
-    if event.get("event") != "charge.success":
+    event_name = str(event.get("event") or "")
+    if event_name not in ("charge.success", "charge.failed"):
+        # Includes test.ping and refund.processed; acknowledge events this
+        # deposit endpoint does not own.
         return {"received": True}
     data = event.get("data") if isinstance(event.get("data"), dict) else {}
-    reference = str(data.get("reference") or "")
-    txn = await db.transactions.find_one({"type": "deposit", "gateway": "opustack", "reference": reference})
-    if txn:
-        await _apply_opustack_verification(txn, await _verify_opustack(reference))
+    reference = str(data.get("reference") or "").strip()
+    if not reference:
+        raise HTTPException(status_code=400, detail="Webhook is missing the payment reference.")
+    txn = await db.transactions.find_one({
+        "type": "deposit", "gateway": "opustack", "reference": reference,
+    })
+    if not txn:
+        logging.getLogger(__name__).warning(
+            "OpusTack %s webhook has no matching NexusBet deposit: %s", event_name, reference
+        )
+        # Acknowledge unknown references to prevent endless provider retries;
+        # no wallet operation is performed.
+        return {"received": True}
+    # Always verify directly with OpusTack. The webhook payload alone is not
+    # sufficient authority to credit a wallet, even with a valid signature.
+    verified = await _verify_opustack(reference)
+    await _apply_opustack_verification(txn, verified)
     return {"received": True}
 
 
@@ -2329,6 +2408,8 @@ async def review_transaction(transaction_id: str, action: Literal["approve", "re
     # Admin review is an emergency override alongside gateway verification.
     # Never re-credit a deposit that the gateway or another admin already credited.
     if txn.get("type") == "deposit":
+        if txn.get("gateway") == "opustack" and txn.get("gateway_mode") == "test" and action == "approve":
+            raise HTTPException(status_code=409, detail="Test-mode OpusTack payments cannot be manually credited.")
         if txn.get("credited") or txn.get("status") in ("approved", "credited"):
             raise HTTPException(status_code=409, detail="Deposit has already been credited")
         if txn.get("status") not in ("pending", "initiating", "review_required", "failed"):
